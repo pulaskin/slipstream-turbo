@@ -1,0 +1,179 @@
+use crate::name::{labels_to_lossy_name, parse_name_raw};
+use crate::types::{DecodeQueryError, DnsError, Question, Rcode, RR_OPT};
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Header {
+    pub(crate) id: u16,
+    pub(crate) is_response: bool,
+    pub(crate) rd: bool,
+    pub(crate) cd: bool,
+    pub(crate) qdcount: u16,
+    pub(crate) ancount: u16,
+    pub(crate) nscount: u16,
+    pub(crate) arcount: u16,
+    pub(crate) rcode: Option<Rcode>,
+    pub(crate) offset: usize,
+}
+
+pub(crate) fn parse_header(packet: &[u8]) -> Option<Header> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let id = read_u16(packet, 0)?;
+    let flags = read_u16(packet, 2)?;
+    let qdcount = read_u16(packet, 4)?;
+    let ancount = read_u16(packet, 6)?;
+    let nscount = read_u16(packet, 8)?;
+    let arcount = read_u16(packet, 10)?;
+
+    let is_response = flags & 0x8000 != 0;
+    let rd = flags & 0x0100 != 0;
+    let cd = flags & 0x0010 != 0;
+    let rcode = Rcode::from_u8((flags & 0x000f) as u8);
+
+    Some(Header {
+        id,
+        is_response,
+        rd,
+        cd,
+        qdcount,
+        ancount,
+        nscount,
+        arcount,
+        rcode,
+        offset: 12,
+    })
+}
+
+#[derive(Debug)]
+enum ParseError {
+    NoQuestion,
+    Malformed,
+}
+
+fn parse_first_question(
+    packet: &[u8],
+    qdcount: u16,
+    offset: usize,
+) -> Result<Option<Question>, ParseError> {
+    if qdcount == 0 {
+        return Err(ParseError::NoQuestion);
+    }
+    let (question, _) = parse_question(packet, offset).map_err(|_| ParseError::Malformed)?;
+    Ok(Some(question))
+}
+
+pub(crate) fn parse_question_for_reply(
+    packet: &[u8],
+    qdcount: u16,
+    offset: usize,
+) -> Result<Option<Question>, DecodeQueryError> {
+    match parse_first_question(packet, qdcount, offset) {
+        Ok(question) => Ok(question),
+        Err(ParseError::NoQuestion) => Ok(None),
+        Err(ParseError::Malformed) => Err(DecodeQueryError::Drop),
+    }
+}
+
+pub(crate) fn parse_question(packet: &[u8], offset: usize) -> Result<(Question, usize), DnsError> {
+    let (raw_labels, mut offset) =
+        parse_name_raw(packet, offset).map_err(|_| DnsError::new("bad name"))?;
+    if offset + 4 > packet.len() {
+        return Err(DnsError::new("truncated question"));
+    }
+    let qtype = read_u16(packet, offset).ok_or_else(|| DnsError::new("truncated qtype"))?;
+    offset += 2;
+    let qclass = read_u16(packet, offset).ok_or_else(|| DnsError::new("truncated qclass"))?;
+    offset += 2;
+    let name = labels_to_lossy_name(&raw_labels);
+    Ok((
+        Question {
+            name,
+            raw_labels,
+            qtype,
+            qclass,
+        },
+        offset,
+    ))
+}
+
+/// Parse EDNS0 OPT UDP payload size from Additional section; returns 512 if absent.
+pub(crate) fn parse_edns_udp_size(
+    packet: &[u8],
+    mut offset: usize,
+    ancount: u16,
+    nscount: u16,
+    arcount: u16,
+) -> u16 {
+    if arcount == 0 {
+        return 512;
+    }
+    let skip_rrs = (ancount as usize).saturating_add(nscount as usize);
+    for _ in 0..skip_rrs {
+        let Ok((_, next_off)) = parse_name_raw(packet, offset) else {
+            return 512;
+        };
+        if next_off + 10 > packet.len() {
+            return 512;
+        }
+        let Some(rdlen) = read_u16(packet, next_off + 8) else {
+            return 512;
+        };
+        offset = next_off + 10 + rdlen as usize;
+        if offset > packet.len() {
+            return 512;
+        }
+    }
+    for _ in 0..arcount {
+        let Ok((_, next_off)) = parse_name_raw(packet, offset) else {
+            return 512;
+        };
+        if next_off + 10 > packet.len() {
+            return 512;
+        }
+        let Some(rtype) = read_u16(packet, next_off) else {
+            return 512;
+        };
+        let Some(rclass) = read_u16(packet, next_off + 2) else {
+            return 512;
+        };
+        let Some(rdlen) = read_u16(packet, next_off + 8) else {
+            return 512;
+        };
+        if rtype == RR_OPT {
+            return rclass.max(512);
+        }
+        offset = next_off + 10 + rdlen as usize;
+        if offset > packet.len() {
+            return 512;
+        }
+    }
+    512
+}
+
+pub(crate) fn read_u16(packet: &[u8], offset: usize) -> Option<u16> {
+    if offset + 2 > packet.len() {
+        return None;
+    }
+    Some(u16::from_be_bytes([packet[offset], packet[offset + 1]]))
+}
+
+pub(crate) fn read_u32(packet: &[u8], offset: usize) -> Option<u32> {
+    if offset + 4 > packet.len() {
+        return None;
+    }
+    Some(u32::from_be_bytes([
+        packet[offset],
+        packet[offset + 1],
+        packet[offset + 2],
+        packet[offset + 3],
+    ]))
+}
+
+pub(crate) fn write_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+pub(crate) fn write_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_be_bytes());
+}

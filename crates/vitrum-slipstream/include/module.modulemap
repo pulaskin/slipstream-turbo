@@ -1,0 +1,4 @@
+module Slipstream {
+    header "vitrum_slipstream.h"
+    export *
+}

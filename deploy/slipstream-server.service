@@ -1,0 +1,25 @@
+[Unit]
+Description=Slipstream Turbo QUIC-over-DNS Tunnel Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/dnstunnel
+ExecStart=/opt/dnstunnel/slipstream-server \
+  --dns-listen-host 0.0.0.0 \
+  --dns-listen-port 53 \
+  --domain t.example.com \
+  --target-address 127.0.0.1:10806 \
+  --cert /opt/dnstunnel/slip.crt \
+  --key /opt/dnstunnel/slip.key \
+  --reset-seed /opt/dnstunnel/reset.seed \
+  --max-connections 2048 \
+  --idle-timeout-seconds 180
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
