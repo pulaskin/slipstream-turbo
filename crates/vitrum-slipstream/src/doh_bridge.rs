@@ -72,6 +72,7 @@ const MAX_DNS_RESPONSE_BYTES: usize = 65_535;
 static SHARED_ROOT_STORE: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
 static SHARED_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 static TEST_DELAY_MS: OnceLock<u64> = OnceLock::new();
+#[cfg(target_vendor = "apple")]
 static LAST_MALLOC_TRIM_MS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_vendor = "apple")]
