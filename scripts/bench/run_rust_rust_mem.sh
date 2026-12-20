@@ -43,12 +43,6 @@ client_pid=""
 while kill -0 "${BENCH_PID}" 2>/dev/null; do
   server_pid=$(pgrep -n -f "slipstream-server.*--dns-listen-port ${DNS_LISTEN_PORT}" || true)
   client_pid=$(pgrep -n -f "slipstream-client.*--tcp-listen-port ${CLIENT_TCP_PORT}" || true)
-  if [[ -z "${server_pid}" ]]; then
-    server_pid=$(pgrep -n -f "slipstream-server" || true)
-  fi
-  if [[ -z "${client_pid}" ]]; then
-    client_pid=$(pgrep -n -f "slipstream-client" || true)
-  fi
   if [[ -n "${server_pid}" && -n "${client_pid}" ]]; then
     break
   fi
@@ -64,8 +58,20 @@ fi
 printf "ts_ms,server_rss_kb,client_rss_kb\n" > "${MEM_LOG}"
 while kill -0 "${BENCH_PID}" 2>/dev/null; do
   ts=$(date +%s%3N)
-  rss_server=$(ps -o rss= -p "${server_pid}" 2>/dev/null | tr -d ' ' || true)
-  rss_client=$(ps -o rss= -p "${client_pid}" 2>/dev/null | tr -d ' ' || true)
+  if ! kill -0 "${server_pid}" 2>/dev/null; then
+    server_pid=$(pgrep -n -f "slipstream-server.*--dns-listen-port ${DNS_LISTEN_PORT}" || true)
+  fi
+  if ! kill -0 "${client_pid}" 2>/dev/null; then
+    client_pid=$(pgrep -n -f "slipstream-client.*--tcp-listen-port ${CLIENT_TCP_PORT}" || true)
+  fi
+  rss_server=""
+  rss_client=""
+  if [[ -n "${server_pid}" ]]; then
+    rss_server=$(ps -o rss= -p "${server_pid}" 2>/dev/null | tr -d ' ' || true)
+  fi
+  if [[ -n "${client_pid}" ]]; then
+    rss_client=$(ps -o rss= -p "${client_pid}" 2>/dev/null | tr -d ' ' || true)
+  fi
   printf "%s,%s,%s\n" "${ts}" "${rss_server:-0}" "${rss_client:-0}" >> "${MEM_LOG}"
   sleep "${MEM_SAMPLE_SECS}"
 done
