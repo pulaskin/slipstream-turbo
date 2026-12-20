@@ -52,11 +52,13 @@ static inline uint64_t picoquic_cubic_cwin_init(const picoquic_path_t* path_x)
     if (path_x->slipstream_gentle_cc == 1) {
         floor_val = 4096;
     } else if (path_x->slipstream_gentle_cc == 2) {
-        floor_val = 16384;
+        floor_val = 20480;
     } else if (path_x->slipstream_gentle_cc == 3) {
-        floor_val = 24576;
+        floor_val = 32768;
+    } else if (path_x->slipstream_gentle_cc == 4) {
+        floor_val = 49152;
     } else {
-        floor_val = 16384;
+        floor_val = 28672;
     }
     return base > floor_val ? base : floor_val;
 }
@@ -70,9 +72,11 @@ static inline uint64_t picoquic_cubic_cwin_min(const picoquic_path_t* path_x)
     } else if (path_x->slipstream_gentle_cc == 2) {
         floor_val = 16384;
     } else if (path_x->slipstream_gentle_cc == 3) {
-        floor_val = 24576;
+        floor_val = 20480;
+    } else if (path_x->slipstream_gentle_cc == 4) {
+        floor_val = 32768;
     } else {
-        floor_val = 4096;
+        floor_val = 8192;
     }
     return base > floor_val ? base : floor_val;
 }
@@ -83,10 +87,10 @@ static inline uint64_t picoquic_cubic_hystart_floor(const picoquic_path_t* path_
         return 6144;
     }
     if (path_x->slipstream_gentle_cc >= 2) {
-        /* DoH (2) and DoT (3) run over reliable TCP/TLS; skip RTT-jitter HyStart slashing on LTE */
+        /* DoH (2), DoT (3), and plain TCP (4) run over reliable TCP; skip RTT-jitter HyStart slashing on LTE */
         return UINT64_MAX;
     }
-    return 24576;
+    return 65536;
 }
 
 static inline double picoquic_cubic_eff_mtu(const picoquic_path_t* path_x)
@@ -98,16 +102,20 @@ static inline double picoquic_cubic_eff_mtu(const picoquic_path_t* path_x)
         floor_mtu = 800.0;
     } else if (path_x->slipstream_gentle_cc == 3) {
         floor_mtu = 1000.0;
+    } else if (path_x->slipstream_gentle_cc == 4) {
+        floor_mtu = 1100.0;
     } else {
         floor_mtu = 600.0;
     }
     return ((double)path_x->send_mtu < floor_mtu) ? floor_mtu : (double)path_x->send_mtu;
 }
 
-/* Cap DoH/DoT upload CWND for 250-300ms mobile LTE BDP with COBS-255 (235B/pkt) & 6-IP aggregation.
- * DoH (cc_profile=2): 40 KB (~170 pkts); DoT (cc_profile=3): 64 KB (~272 pkts). */
-#define SLIPSTREAM_DOH_MAX_CWIN 40960
-#define SLIPSTREAM_DOT_MAX_CWIN 65536
+/* Cap DoH/DoT/TCP upload CWND for 250-350ms mobile LTE BDP with COBS-255 (235B/pkt) & 6-IP x 2-slot pooling.
+ * DoH (cc_profile=2): 48 KB; DoT (cc_profile=3): 44 KB (32 KB init / 20 KB min);
+ * Plain TCP:1253/53 (cc_profile=4): 80 KB (48 KB init / 32 KB min). */
+#define SLIPSTREAM_DOH_MAX_CWIN 49152
+#define SLIPSTREAM_DOT_MAX_CWIN 45056
+#define SLIPSTREAM_TCP_MAX_CWIN 81920
 
 static inline void picoquic_cubic_clamp_doh_cwin(picoquic_path_t* path_x)
 {
@@ -115,6 +123,8 @@ static inline void picoquic_cubic_clamp_doh_cwin(picoquic_path_t* path_x)
         path_x->cwin = SLIPSTREAM_DOH_MAX_CWIN;
     } else if (path_x->slipstream_gentle_cc == 3 && path_x->cwin > SLIPSTREAM_DOT_MAX_CWIN) {
         path_x->cwin = SLIPSTREAM_DOT_MAX_CWIN;
+    } else if (path_x->slipstream_gentle_cc == 4 && path_x->cwin > SLIPSTREAM_TCP_MAX_CWIN) {
+        path_x->cwin = SLIPSTREAM_TCP_MAX_CWIN;
     }
 }
 

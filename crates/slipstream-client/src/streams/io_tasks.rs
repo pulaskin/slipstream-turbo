@@ -70,35 +70,84 @@ pub(super) fn spawn_client_writer(
         while let Some(msg) = write_rx.recv().await {
             match msg {
                 StreamWrite::Data(data) => {
-                    let mut buffer = data;
                     let mut saw_fin = false;
-                    while buffer.len() < coalesce_max_bytes {
-                        match write_rx.try_recv() {
-                            Ok(StreamWrite::Data(more)) => {
-                                buffer.extend_from_slice(&more);
-                                if buffer.len() >= coalesce_max_bytes {
-                                    break;
+                    let len = match write_rx.try_recv() {
+                        Err(mpsc::error::TryRecvError::Empty) => {
+                            let len = data.len();
+                            if write_half.write_all(&data).await.is_err() {
+                                let _ = command_tx.send(Command::StreamWriteError {
+                                    stream_id,
+                                    generation,
+                                });
+                                return;
+                            }
+                            len
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            saw_fin = true;
+                            let len = data.len();
+                            if write_half.write_all(&data).await.is_err() {
+                                let _ = command_tx.send(Command::StreamWriteError {
+                                    stream_id,
+                                    generation,
+                                });
+                                return;
+                            }
+                            len
+                        }
+                        Ok(StreamWrite::Fin) => {
+                            saw_fin = true;
+                            let len = data.len();
+                            if write_half.write_all(&data).await.is_err() {
+                                let _ = command_tx.send(Command::StreamWriteError {
+                                    stream_id,
+                                    generation,
+                                });
+                                return;
+                            }
+                            len
+                        }
+                        Ok(StreamWrite::Data(second)) => {
+                            // Allocate >= 16 KB so Apple libmalloc routes coalesce buffers to
+                            // Malloc Large (immediately unmapped on drop) instead of fragmenting Malloc Small.
+                            let init_cap = (data.len() + second.len())
+                                .max(16 * 1024)
+                                .min(coalesce_max_bytes.max(16 * 1024));
+                            let mut buffer = Vec::with_capacity(init_cap);
+                            buffer.extend_from_slice(&data);
+                            buffer.extend_from_slice(&second);
+                            drop(data);
+                            drop(second);
+                            while buffer.len() < coalesce_max_bytes {
+                                match write_rx.try_recv() {
+                                    Ok(StreamWrite::Data(more)) => {
+                                        buffer.extend_from_slice(&more);
+                                        if buffer.len() >= coalesce_max_bytes {
+                                            break;
+                                        }
+                                    }
+                                    Ok(StreamWrite::Fin) => {
+                                        saw_fin = true;
+                                        break;
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        saw_fin = true;
+                                        break;
+                                    }
                                 }
                             }
-                            Ok(StreamWrite::Fin) => {
-                                saw_fin = true;
-                                break;
+                            let len = buffer.len();
+                            if write_half.write_all(&buffer).await.is_err() {
+                                let _ = command_tx.send(Command::StreamWriteError {
+                                    stream_id,
+                                    generation,
+                                });
+                                return;
                             }
-                            Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                saw_fin = true;
-                                break;
-                            }
+                            len
                         }
-                    }
-                    let len = buffer.len();
-                    if write_half.write_all(&buffer).await.is_err() {
-                        let _ = command_tx.send(Command::StreamWriteError {
-                            stream_id,
-                            generation,
-                        });
-                        return;
-                    }
+                    };
                     let _ = command_tx.send(Command::StreamWriteDrained {
                         stream_id,
                         bytes: len,

@@ -34,8 +34,10 @@ pub struct ClientConfig<'a> {
     pub use_base64ci: bool,
     pub use_cobs255: bool,
     pub use_batch: bool,
+    pub use_tcp_batch: bool,
     /// CWND profile: 0 = Turbo (Beeline/fast DNS), 1 = UDP-Gentle (Yandex UDP / slow DNS),
-    /// 2 = DoH-Balanced (Yandex DoH HTTP/2), 3 = DoT-Fast (Yandex DoT :853).
+    /// 2 = DoH-Balanced (Yandex DoH HTTP/2), 3 = DoT-Fast (Yandex DoT :853),
+    /// 4 = TCP-Fast (Yandex plain TCP:1253 / TCP:53).
     pub cc_profile: u8,
     pub allow_standby: bool,
     pub battery_saver: bool,

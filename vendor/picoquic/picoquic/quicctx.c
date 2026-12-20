@@ -32,6 +32,170 @@
 #include <time.h>
 #include <errno.h>
 #endif
+#ifdef __APPLE__
+#include <pthread.h>
+#include <sys/mman.h>
+
+#define PICOQUIC_SLAB_BYTES (64u * 1024u)
+#define PICOQUIC_SLAB_HDR_BYTES 64u
+#define PICOQUIC_SLAB_SLOT_HDR 16u
+#define PICOQUIC_SLAB_NUM_CLASSES 5u
+
+static const uint32_t k_picoquic_slab_payload[PICOQUIC_SLAB_NUM_CLASSES] = {
+    256u, 512u, 832u, 1216u, 1664u
+};
+
+_Static_assert(sizeof(picoquic_stream_data_node_t) <= 1664u, "stream_data_node exceeds max slab payload");
+_Static_assert(sizeof(picoquic_packet_t) <= 1664u, "packet_t exceeds max slab payload");
+
+typedef struct st_picoquic_slab_slot_t {
+    struct st_picoquic_slab_t* owner;
+    struct st_picoquic_slab_slot_t* next_free;
+} picoquic_slab_slot_t;
+
+typedef struct st_picoquic_slab_t {
+    struct st_picoquic_slab_t* prev;
+    struct st_picoquic_slab_t* next;
+    picoquic_slab_slot_t* free_head;
+    uint32_t in_use;
+    uint32_t initialized;
+    uint32_t stride;
+    uint32_t capacity;
+    uint8_t class_idx;
+} picoquic_slab_t;
+
+static pthread_mutex_t g_picoquic_slab_lock = PTHREAD_MUTEX_INITIALIZER;
+static picoquic_slab_t* g_picoquic_slab_heads[PICOQUIC_SLAB_NUM_CLASSES] = { NULL };
+
+void* picoquic_transient_alloc(size_t size)
+{
+    uint32_t ci = 0;
+    while (ci < PICOQUIC_SLAB_NUM_CLASSES && size > k_picoquic_slab_payload[ci]) {
+        ci++;
+    }
+    if (ci >= PICOQUIC_SLAB_NUM_CLASSES) {
+        picoquic_slab_slot_t* fallback = (picoquic_slab_slot_t*)malloc(PICOQUIC_SLAB_SLOT_HDR + size);
+        if (fallback == NULL) {
+            return NULL;
+        }
+        fallback->owner = NULL;
+        fallback->next_free = NULL;
+        return (uint8_t*)fallback + PICOQUIC_SLAB_SLOT_HDR;
+    }
+    uint32_t stride = PICOQUIC_SLAB_SLOT_HDR + k_picoquic_slab_payload[ci];
+    uint32_t capacity = (PICOQUIC_SLAB_BYTES - PICOQUIC_SLAB_HDR_BYTES) / stride;
+    pthread_mutex_lock(&g_picoquic_slab_lock);
+    /* Pick the most-full non-full slab in this size class so low-load allocations pack into 1 slab
+     * while all other slabs drain to in_use == 0 and munmap() back to iOS immediately. */
+    picoquic_slab_t* best = NULL;
+    for (picoquic_slab_t* s = g_picoquic_slab_heads[ci]; s != NULL; s = s->next) {
+        if (s->in_use < s->capacity) {
+            if (best == NULL || s->in_use > best->in_use) {
+                best = s;
+                if (best->in_use + 1 == best->capacity) {
+                    break;
+                }
+            }
+        }
+    }
+    if (best == NULL) {
+        void* mem = mmap(NULL, PICOQUIC_SLAB_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mem == MAP_FAILED) {
+            pthread_mutex_unlock(&g_picoquic_slab_lock);
+            picoquic_slab_slot_t* fallback = (picoquic_slab_slot_t*)malloc(PICOQUIC_SLAB_SLOT_HDR + size);
+            if (fallback == NULL) {
+                return NULL;
+            }
+            fallback->owner = NULL;
+            fallback->next_free = NULL;
+            return (uint8_t*)fallback + PICOQUIC_SLAB_SLOT_HDR;
+        }
+        best = (picoquic_slab_t*)mem;
+        best->prev = NULL;
+        best->next = g_picoquic_slab_heads[ci];
+        best->free_head = NULL;
+        best->in_use = 0;
+        best->initialized = 0;
+        best->stride = stride;
+        best->capacity = capacity;
+        best->class_idx = (uint8_t)ci;
+        if (g_picoquic_slab_heads[ci] != NULL) {
+            g_picoquic_slab_heads[ci]->prev = best;
+        }
+        g_picoquic_slab_heads[ci] = best;
+    }
+    picoquic_slab_slot_t* slot;
+    if (best->free_head != NULL) {
+        slot = best->free_head;
+        best->free_head = slot->next_free;
+    } else if (best->initialized < best->capacity) {
+        uint8_t* base = (uint8_t*)best + PICOQUIC_SLAB_HDR_BYTES;
+        slot = (picoquic_slab_slot_t*)(base + (size_t)best->initialized * (size_t)best->stride);
+        best->initialized++;
+    } else {
+        pthread_mutex_unlock(&g_picoquic_slab_lock);
+        picoquic_slab_slot_t* fallback = (picoquic_slab_slot_t*)malloc(PICOQUIC_SLAB_SLOT_HDR + size);
+        if (fallback == NULL) {
+            return NULL;
+        }
+        fallback->owner = NULL;
+        fallback->next_free = NULL;
+        return (uint8_t*)fallback + PICOQUIC_SLAB_SLOT_HDR;
+    }
+    slot->owner = best;
+    slot->next_free = NULL;
+    best->in_use++;
+    pthread_mutex_unlock(&g_picoquic_slab_lock);
+    return (uint8_t*)slot + PICOQUIC_SLAB_SLOT_HDR;
+}
+
+void picoquic_transient_free(void* ptr)
+{
+    if (ptr == NULL) {
+        return;
+    }
+    picoquic_slab_slot_t* slot = (picoquic_slab_slot_t*)((uint8_t*)ptr - PICOQUIC_SLAB_SLOT_HDR);
+    uintptr_t raw_owner = (uintptr_t)slot->owner;
+    if (raw_owner == 0) {
+        free(slot);
+        return;
+    }
+    if ((raw_owner & (uintptr_t)1u) != 0) {
+        /* Guard against double-free corrupting slab in_use / free_head. */
+        return;
+    }
+    picoquic_slab_t* slab = (picoquic_slab_t*)raw_owner;
+    pthread_mutex_lock(&g_picoquic_slab_lock);
+    if (((uintptr_t)slot->owner & (uintptr_t)1u) != 0) {
+        pthread_mutex_unlock(&g_picoquic_slab_lock);
+        return;
+    }
+    slot->owner = (picoquic_slab_t*)(raw_owner | (uintptr_t)1u);
+    uint8_t ci = slab->class_idx;
+    slot->next_free = slab->free_head;
+    slab->free_head = slot;
+    if (slab->in_use > 0) {
+        slab->in_use--;
+    }
+    if (slab->in_use == 0) {
+        if (slab->prev != NULL) {
+            slab->prev->next = slab->next;
+        } else {
+            g_picoquic_slab_heads[ci] = slab->next;
+        }
+        if (slab->next != NULL) {
+            slab->next->prev = slab->prev;
+        }
+        pthread_mutex_unlock(&g_picoquic_slab_lock);
+        munmap(slab, PICOQUIC_SLAB_BYTES);
+        return;
+    }
+    pthread_mutex_unlock(&g_picoquic_slab_lock);
+}
+#else
+void* picoquic_transient_alloc(size_t size) { return malloc(size); }
+void picoquic_transient_free(void* ptr) { free(ptr); }
+#endif
 
 
 /*
@@ -1023,7 +1187,7 @@ void picoquic_free(picoquic_quic_t* quic)
         /* delete packets in pool */
         while (quic->p_first_packet != NULL) {
             picoquic_packet_t * p = quic->p_first_packet->packet_previous;
-            free(quic->p_first_packet);
+            picoquic_transient_free(quic->p_first_packet);
             quic->p_first_packet = p;
             quic->nb_packets_allocated--;
             quic->nb_packets_in_pool--;
@@ -1032,7 +1196,7 @@ void picoquic_free(picoquic_quic_t* quic)
         /* delete data nodes in pool */
         while (quic->p_first_data_node != NULL) {
             picoquic_stream_data_node_t* p = quic->p_first_data_node->next_stream_data;
-            free(quic->p_first_data_node);
+            picoquic_transient_free(quic->p_first_data_node);
             quic->p_first_data_node = p;
             quic->nb_data_nodes_allocated--;
             quic->nb_data_nodes_in_pool--;
@@ -1310,10 +1474,18 @@ int picoquic_register_net_secret(picoquic_cnx_t* cnx)
 void picoquic_init_transport_parameters(picoquic_tp_t* tp, int client_mode)
 {
     memset(tp, 0, sizeof(picoquic_tp_t));
-    tp->initial_max_stream_data_bidi_local = 0x200000;
-    tp->initial_max_stream_data_bidi_remote = 0x100000;
+    if (client_mode) {
+        tp->initial_max_stream_data_bidi_local = 0x100000;
+        tp->initial_max_stream_data_bidi_remote = 0x100000;
+        tp->initial_max_data = 0x200000;
+        tp->max_ack_delay = 5000;
+    } else {
+        tp->initial_max_stream_data_bidi_local = 0x200000;
+        tp->initial_max_stream_data_bidi_remote = 0x200000;
+        tp->initial_max_data = 0x800000;
+        tp->max_ack_delay = 1000;
+    }
     tp->initial_max_stream_data_uni = 65535;
-    tp->initial_max_data = 0x400000;
     tp->initial_max_stream_id_bidir = 512;
     tp->initial_max_stream_id_unidir = 512;
     tp->max_idle_timeout = PICOQUIC_MICROSEC_HANDSHAKE_MAX/1000;
@@ -1321,9 +1493,8 @@ void picoquic_init_transport_parameters(picoquic_tp_t* tp, int client_mode)
     tp->max_datagram_frame_size = 0;
     tp->ack_delay_exponent = 3;
     tp->active_connection_id_limit = PICOQUIC_NB_PATH_TARGET;
-    tp->max_ack_delay = PICOQUIC_ACK_DELAY_MAX;
     tp->enable_loss_bit = 2;
-    tp->min_ack_delay = PICOQUIC_ACK_DELAY_MIN;
+    tp->min_ack_delay = 0;
     tp->enable_time_stamp = 0;
     tp->enable_bdp_frame = 0;
 }
@@ -3038,15 +3209,9 @@ void* picoquic_stream_data_node_value(picosplay_node_t* node)
 
 void picoquic_stream_data_node_recycle(picoquic_stream_data_node_t* stream_data)
 {
-    if (stream_data->quic->nb_data_nodes_in_pool < PICOQUIC_MAX_PACKETS_IN_POOL) {
-        stream_data->next_stream_data = stream_data->quic->p_first_data_node;
-        stream_data->quic->p_first_data_node = stream_data;
-        stream_data->quic->nb_data_nodes_in_pool++;
-    }
-    else {
-        stream_data->quic->nb_data_nodes_allocated--;
-        free(stream_data);
-    }
+    /* Variable-sized nodes are always returned directly to the size-classed mmap slab pool. */
+    stream_data->quic->nb_data_nodes_allocated--;
+    picoquic_transient_free(stream_data);
 }
 
 void picoquic_stream_data_node_delete(void* tree, picosplay_node_t* node)
@@ -3056,34 +3221,31 @@ void picoquic_stream_data_node_delete(void* tree, picosplay_node_t* node)
     picoquic_stream_data_node_recycle(stream_data);
 }
 
-picoquic_stream_data_node_t* picoquic_stream_data_node_alloc(picoquic_quic_t* quic)
+picoquic_stream_data_node_t* picoquic_stream_data_node_alloc_sized(picoquic_quic_t* quic, size_t data_length)
 {
-    picoquic_stream_data_node_t* stream_data = quic->p_first_data_node;
-    
-    if (stream_data == NULL) {
-        stream_data = (picoquic_stream_data_node_t*)
-            malloc(sizeof(picoquic_stream_data_node_t));
-
-        if (stream_data != NULL) {
-            /* It might be sufficient to zero the metadata, but zeroing everything
-             * appears safer, and does not confuse checkers like valgrind.
-             */
-            memset(stream_data, 0, sizeof(picoquic_stream_data_node_t));
-            stream_data->quic = quic;
-            quic->nb_data_nodes_allocated++;
-            if (quic->nb_data_nodes_allocated > quic->nb_data_nodes_allocated_max) {
-                quic->nb_data_nodes_allocated_max = quic->nb_data_nodes_allocated;
-            }
-        }
+    if (data_length > PICOQUIC_MAX_PACKET_SIZE) {
+        data_length = PICOQUIC_MAX_PACKET_SIZE;
     }
-    else {
-        quic->p_first_data_node = stream_data->next_stream_data;
-        stream_data->next_stream_data = NULL;
-        stream_data->bytes = NULL;
-        quic->nb_data_nodes_in_pool--;
+    size_t hdr_size = offsetof(picoquic_stream_data_node_t, data);
+    size_t alloc_size = hdr_size + data_length;
+    picoquic_stream_data_node_t* stream_data =
+        (picoquic_stream_data_node_t*)picoquic_transient_alloc(alloc_size);
+
+    if (stream_data != NULL) {
+        memset(stream_data, 0, hdr_size);
+        stream_data->quic = quic;
+        quic->nb_data_nodes_allocated++;
+        if (quic->nb_data_nodes_allocated > quic->nb_data_nodes_allocated_max) {
+            quic->nb_data_nodes_allocated_max = quic->nb_data_nodes_allocated;
+        }
     }
 
     return stream_data;
+}
+
+picoquic_stream_data_node_t* picoquic_stream_data_node_alloc(picoquic_quic_t* quic)
+{
+    return picoquic_stream_data_node_alloc_sized(quic, PICOQUIC_MAX_PACKET_SIZE);
 }
 
 
@@ -3383,8 +3545,24 @@ picoquic_stream_head_t* picoquic_create_stream(picoquic_cnx_t* cnx, uint64_t str
     return stream;
 }
 
+void picoquic_consume_discarded_stream_data(picoquic_cnx_t* cnx, picoquic_stream_head_t* stream)
+{
+    if (cnx == NULL || stream == NULL) {
+        return;
+    }
+    if (stream->fin_offset > stream->consumed_offset) {
+        cnx->data_consumed += (stream->fin_offset - stream->consumed_offset);
+        stream->consumed_offset = stream->fin_offset;
+    }
+    if (stream->fin_offset > stream->delivered_offset) {
+        stream->delivered_offset = stream->fin_offset;
+    }
+    picosplay_empty_tree(&stream->stream_data_tree);
+}
+
 void picoquic_delete_stream(picoquic_cnx_t * cnx, picoquic_stream_head_t* stream)
 {
+    picoquic_consume_discarded_stream_data(cnx, stream);
     picosplay_delete(&cnx->stream_tree, stream);
 }
 
@@ -3467,8 +3645,15 @@ int picoquic_stream_data_consumed(picoquic_cnx_t* cnx, uint64_t stream_id, uint6
         stream->fin_signalled = 1;
     }
 
-    if (!stream->fin_received && !stream->reset_received && 2 * stream->consumed_offset > stream->maxdata_local) {
-        cnx->max_stream_data_needed = 1;
+    {
+        uint64_t stream_win = cnx->local_parameters.initial_max_stream_data_bidi_local;
+        if (stream_win == 0) {
+            stream_win = 0x80000;
+        }
+        if (!stream->fin_received && !stream->reset_received &&
+            stream->consumed_offset + ((3 * stream_win) / 4) > stream->maxdata_local) {
+            cnx->max_stream_data_needed = 1;
+        }
     }
 
     if (stream->fin_signalled) {

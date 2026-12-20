@@ -54,7 +54,9 @@ mod decode;
 mod forwarding;
 mod session;
 
+#[cfg(test)]
 pub(crate) use decode::handle_packet;
+pub(crate) use decode::{handle_packet_dedup, handle_tcp_packet};
 
 #[cfg(not(windows))]
 fn dummy_sockaddr_storage() -> libc::sockaddr_storage {

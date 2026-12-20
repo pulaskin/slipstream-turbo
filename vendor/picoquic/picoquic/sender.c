@@ -384,6 +384,10 @@ int picoquic_stop_sending(picoquic_cnx_t* cnx,
         else if (!stream->stop_sending_requested) {
             stream->local_stop_error = local_stream_error;
             stream->stop_sending_requested = 1;
+            picoquic_consume_discarded_stream_data(cnx, stream);
+            if (stream->fin_received && !stream->fin_signalled) {
+                stream->fin_signalled = 1;
+            }
             picoquic_insert_output_stream(cnx, stream);
         }
     }
@@ -470,7 +474,7 @@ picoquic_packet_t* picoquic_create_packet(picoquic_quic_t * quic)
     picoquic_packet_t* packet = quic->p_first_packet;
     
     if (packet == NULL) {
-        packet = (picoquic_packet_t*)malloc(sizeof(picoquic_packet_t));
+        packet = (picoquic_packet_t*)picoquic_transient_alloc(sizeof(picoquic_packet_t));
         if (packet != NULL) {
             quic->nb_packets_allocated++;
             if (quic->nb_packets_allocated > quic->nb_packets_allocated_max) {
@@ -497,7 +501,7 @@ void picoquic_recycle_packet(picoquic_quic_t * quic, picoquic_packet_t* packet)
 {
     if (packet != NULL) {
         if (quic->nb_packets_in_pool >= PICOQUIC_MAX_PACKETS_IN_POOL) {
-            free(packet);
+            picoquic_transient_free(packet);
             quic->nb_packets_allocated--;
         }
         else {
@@ -4451,7 +4455,11 @@ int picoquic_prepare_packet_ex(picoquic_cnx_t* cnx, int path_id_request,
                 size_t segment_length = 0;
 
                 if (packet_size > 0) {
+                    size_t remaining_buf = send_buffer_max - *send_length;
                     packet_max = cnx->path[path_id]->send_mtu;
+                    if (packet_max > remaining_buf) {
+                        packet_max = remaining_buf;
+                    }
 
                     if (packet_max < packet_size + PICOQUIC_MIN_SEGMENT_SIZE) {
                         break;

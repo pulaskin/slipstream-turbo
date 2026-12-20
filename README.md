@@ -1,79 +1,86 @@
-# Slipstream Turbo (Server v5 + Client v15)
+# Slipstream Turbo (Server v8.3 + Client v17.4)
 
-Высокопроизводительный форк **QUIC-over-DNS (`slipstream-rust`)**, доработанный для работы в условиях жёстких операторских ограничений, низкого лимита QPS на системных DNS-резолверах и «белых списков» (whitelists) без прямого доступа к IP VPN-сервера.
+Высокопроизводительный форк **QUIC-over-DNS (`slipstream-rust`)**, доработанный для работы в условиях жёстких операторских ограничений, низких лимитов QPS на системных DNS-резолверах и «белых списков» (whitelists) без прямого доступа к IP VPN-сервера.
 
-Репозиторий объединяет **серверную часть (`slipstream-server`)**, **клиентскую часть (`slipstream-client`)**, пропатченное ядро **`picoquic`**, а также **C-FFI библиотеку-мост (`crates/vitrum-slipstream`)** с поддержкой **DoT (`:853`) + DoH (`:443`) 6-IP пул-агрегаторов** и автоматического подбора транспорта.
+Репозиторий объединяет **серверную часть (`slipstream-server`)**, **клиентскую часть (`slipstream-client`)**, пропатченное ядро **`picoquic`**, а также **кроссплатформенную C-FFI библиотеку-мост (`crates/vitrum-slipstream`)** с поддержкой **Adaptive `TC=1` → TCP/53 Big-Batch (~26 КБ)**, **Dual-Stack IPv4 + IPv6 Multi-NS**, **6-IP пул-агрегаторов (`TCP:1253` / `DoT:853` / `DoH:443` / `TCP:53` / `UDP`)** и автоматического подбора транспорта.
+
+> **Хотите выжать 47–67 Мбит/с на мобильном LTE или встроить библиотеку в свой клиент?**
+> Читайте подробное практическое руководство: **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)** (Dual-Stack IPv6 Multi-NS, тюнинг Linux/Xray/WARP, балансировка портов `roundRobin`, настройка `hev-socks5-tunnel` и выживание в 50 МБ Jetsam на iOS).
+
+---
+
+## Реальные результаты (мобильный LTE, 100% через DNS)
+
+| Профиль сети | Download | Upload | Пинг | Активный режим |
+| :--- | :--- | :--- | :--- | :--- |
+| Мобильный оператор A (LTE) | **66.9 Мбит/с** | 1.17 Мбит/с | 145 мс | Adaptive TCP/53 Big-Batch + IPv6 Multi-NS |
+| Мобильный оператор B (LTE, высокий RTT) | **47.5 Мбит/с** | 0.64–0.70 Мбит/с | 155 мс | DoT:853 6-IP Pool + High-RTT Big-Batch RACK + IPv6 Multi-NS |
+| Мобильный оператор C (LTE) | **27.2 Мбит/с** | 2.28 Мбит/с | 477 мс | Hybrid Big-Batch + Multi-NS |
 
 ---
 
 ## Что улучшено по сравнению с оригинальным `slipstream-rust`
 
-### 1. Протокол и кодирование (`crates/slipstream-dns`)
-- **`COBS-255` (8-битный бинарный QNAME, префикс `_`):** кодирует произвольные байты в DNS-метки с накладными расходами ровно **+1 байт** (без единой лишней точки `.`). Для 10-символьного домена вроде `t.test.org` в один DNS-запрос помещается **237 байт** полезного QUIC-пакета (против `149 Б` в `Base32` и `178 Б` в `Base64-CI`) — **+59% к upload** на тех же QPS.
-- **`Base64-CI` (префикс `8` / `1`):** 6-битное регистронезависимое кодирование (`178 Б` на 10-символьном домене) для резолверов, которые не пропускают не-ASCII байты.
-- **Автоматические пробы за 1 RTT на старте:**
-  - `9probe` — проверка базовой пропускной способности и поддержки длинных TXT-ответов.
-  - `9c64` — проверка 6-битного `Base64-CI` алфавита.
-  - `9r8` — проверка полной 8-битной прозрачности `0x00..=0xFF` для включения `COBS-255`.
-  - `9big3850` — проверка пропуска увеличенных UDP-ответов при `EDNS = 4096`.
-- **Обратная совместимость:** сервер одновременно принимает `COBS-255` (`_`), `Base64-CI` (`8`/`1`) и классический `Base32` (`0` или без префикса).
+### 1. Adaptive `TC=1` → TCP/53 Big-Batch + Dual-Stack IPv6 Multi-NS (`Server v8.3` + `Client v17.4`)
+- **TCP/53 Big-Batch (префиксы `~` / `!`):** когда у сервера есть активный трафик скачивания, он отвечает на UDP-запрос коротким флагом `TC=1` (Truncated), а рекурсивный резолвер автоматически переспрашивает этот запрос по **TCP/53**, где сервер упаковывает за 1 транзакцию **до 20 полных QUIC-пакетов (~26 КБ)** в один DNS TXT-ответ. Это снимает потолок UDP QPS и разгоняет download в **5–10 раз** (до **67 Мбит/с** на LTE).
+- **Low-rate Upload Detection (`Server v8.3`):** сервер отслеживает входящий аплоад (`>= 1024 Б / 250 мс`) и не выставляет ложный `TC=1` во время медленных мобильных аплоадов — upload остаётся стабильным без лишних TCP-повторов.
+- **High-RTT Mobile LTE Big-Batch RACK (`vendor/picoquic/picoquic/loss_recovery.c`):** в режиме `slipstream_tcp_batch_mode` расширено окно RACK (`delta_seq >= 160`, `rack_delay` 350–900 мс, `base_retx >= 750 мс`), что полностью устраняет ложные ретрансмит-штормы при кросс-IP джиттере 240–360 мс на LTE (подняло скорость на проблемных сетях с `3.9` до `47.5 Мбит/с`).
+- **Dual-Stack IPv4 + IPv6 Multi-NS:** клиент (`vitrum-slipstream`) за 1 RTT проверяет компаньон-домен (`secondaryDomain`, например `t2.example.com` с AAAA-only NS) и делит Big-Batch сессии 50/50 между IPv4 и IPv6 авторитативными NS — **×1.6–2 к download**.
 
-### 2. Multi-Packet QUIC Batching (`"SB"` + `EDNS 4096`)
-- Когда резолвер/клиент передаёт `EDNS UDPsize >= 3950`, сервер (`crates/slipstream-server/src/server.rs`) упаковывает до **3 полных QUIC-пакетов (`3 × 1180 Б`)** в один DNS TXT-ответ (`"SB" + count + [len + pkt]*`) общим размером до **3 920 Б UDP** без `TC=1` и без дополнительного RTT.
-- Клиент распаковывает батч (`unpack_batch_ranges`) и скармливает каждый QUIC-пакет в `picoquic` — это даёт **×3+ к скорости download** при тех же QPS.
-- Для резолверов с `EDNS <= 1232` сервер автоматически ограничивает ответ до `<= 1224 Б` (без IP-фрагментации).
+### 2. Протокол, кодирование и защита от дублей (`crates/slipstream-dns` + `slipstream-server`)
+- **`COBS-255` (8-битный бинарный QNAME, префиксы `_` / `~`):** кодирует произвольные байты в DNS-метки с накладными расходами ровно **+1 байт** (без лишних точек `.`). Для 10-символьного домена (`t.exmpl.io`) в один запрос помещается **237 байт** полезного QUIC-пакета (против `149 Б` в `Base32` и `178 Б` в `Base64-CI`) — **+59% к upload**.
+- **`Base64-CI` (префиксы `8` / `1` / `!`):** 6-битное регистронезависимое кодирование (`178 Б` на 10-символьном домене) для резолверов без 8-битной прозрачности.
+- **Multi-Packet UDP Batching (`"SB"` + `EDNS 4096`):** если TCP/53 недоступен, но резолвер пропускает `EDNS=4096`, сервер упаковывает до **3 QUIC-пакетов (~3 920 Б)** в один UDP-ответ. Для резолверов с `EDNS <= 1232` ответы строго `<= 1224 Б` (без IP-фрагментации).
+- **`DedupCache` (`Server v8.2+`):** 128-битный дедупликатор входящих DNS-запросов (TTL 2с, до 2048 записей / 4 МБ) устраняет зависания хендшейка (`0xc`) на сыром UDP при параллельных ретраях операторских форвардеров.
+- **Стартовые 1-RTT пробы:** `9probe`, `9c64`, `9r8`, `9big3850`, `9tcp24000`. Полная обратная совместимость с классическим `Base32`.
+- **RFC 2308 `SOA TTL=0`:** пустые ответы и `NXDOMAIN` возвращаются с `SOA minimum=0`, предотвращая негативное кеширование рекурсивными резолверами.
 
-### 3. Пул-агрегаторы Яндекс DoT (`:853`) + DoH (`:443`) с Pre-Warm (`crates/vitrum-slipstream`)
-Если системный DNS оператора жёстко режет QPS (например, до 100 QPS) или не отвечает:
-- **6-IP Pooled Aggregators (`dot_bridge.rs` + `doh_bridge.rs`):** 8 параллельных QUIC-сессий чередуются между пулом **DoT `:853`** и пулом **DoH `:443`** сразу по всем 6 IP Яндекса (`77.88.8.8`, `77.88.8.1`, `77.88.8.88`, `77.88.8.2`, `77.88.8.7`, `77.88.8.3`). Даже 1–4 TCP-потока клиента утилизируют пропускную способность всех 6 IP одновременно.
-- **Фоновый `Pre-Warm` и ротация сокетов:** обходит лимиты на количество запросов на одно TLS/H2-соединение без пауз на повторный handshake (`0 мс` переключение) и с нулевой активностью в простое (Standby CPU `< 0.15%`).
-- **Режим `Turbo` для быстрых системных DNS:** если стартовый burst-тест системного DNS проходит без троттлинга, клиент остаётся напрямую на системных резолверах (без мостов DoT/DoH).
-
-### 4. Исправления ядра `picoquic` (`vendor/picoquic`) и сервера
-- **Исправлен баг заморозки `smoothed_rtt` (`timing.c`):** устранён сбой расчёта RTT на первом хендшейке (`UINT64_MAX` и знак таймера), из-за которого завышенный RTT держался всю жизнь сессии и зажимал `pacing_rate`.
-- **RACK-защита от reordering (`loss_recovery.c`):** при распараллеливании запросов по 6 IP пакеты приходят с разбросом 5–20 мс; исправление предотвращает ложное срабатывание потерь и сброс `cwin`.
-- **Настройка `dcubic` и flow control:** увеличены окна для высокого мобильного RTT (`250–300 мс`) — `cwin` для DoT/DoH до `64 КБ / 40 КБ`, QUIC receive window `4 МБ / 1 МБ` (`0 flow_blocked`), а серверный `slipstream_server_cc` работает без искусственного ограничения pacing.
-- **RFC 2308 `SOA TTL=0`:** пустые ответы и `NXDOMAIN` возвращаются с `SOA minimum=0` и `TTL=0`, чтобы промежуточные рекурсивные резолверы не кэшировали отрицательные ответы и не устраивали retry-шторм.
+### 3. Гибридные 6-IP пул-агрегаторы и оптимизация под iOS 50 МБ (`crates/vitrum-slipstream`)
+- **Многоуровневый автовыбор транспорта:** `System DNS Turbo` → `TCP:1253` / `DoT:853` → `DoH:443` → `TCP:53` → `UDP:53/:1253` сразу по всем 6 IP-адресам пула с 2 слотами/IP и фоновым `Pre-Warm` (ротация до лимитов резолвера за `0 мс`).
+- **Оптимизация памяти для iOS NetworkExtension (50 МБ Jetsam):**
+  - Исправлен double-free в upstream `picoquic` (`frames.c`).
+  - Size-classed `mmap` slab allocator на Apple (`quicctx.c`) с мгновенным возвратом освободившихся 64 КБ слабов через `munmap()`.
+  - Автосброс дополнительных слотов моста после 10с простоя и нулевое потребление CPU в Standby (`standbyIdleSecs`).
+  - Итоговый пик памяти `libvitrum_slipstream` на iOS: **`13–18 МБ`**.
 
 ---
 
 ## Быстрая схема работы
 
 ```text
-[Клиент: Xray / SOCKS5]
-         │ (TCP -> 127.0.0.1:7000)
-         ▼
-[slipstream-client / vitrum-slipstream]
-   ├─ Быстрый системный DNS ──► UDP:53 (Turbo, до 30+ Мбит/с)
-   └─ Ограниченный DNS ──────► 6-IP DoT (:853) + DoH (:443) + COBS-255 + Batch-3850
-         │
-         ▼
-[Авторитативный NS: ваш сервер :53/udp]
-         │ (slipstream-server + NOTRACK)
-         ▼
-[127.0.0.1:10806: Xray VLESS / SOCKS5 сервер] ──► Интернет
+[Клиент: Xray (roundRobin по всем ports) / hev-socks5-tunnel]
+          │ (TCP -> 127.0.0.1:<port_0..N>, plain VLESS без TLS)
+          ▼
+[vitrum-slipstream / slipstream-client]
+   ├─ Быстрый системный DNS ──► UDP:53 (Turbo)
+   └─ Ограниченный DNS ──────► 6-IP DoT:853 / TCP:1253 / DoH:443 + COBS-255 + Big-Batch
+          │                                       │
+          ▼ (t.example.com -> A IPv4)             ▼ (t2.example.com -> AAAA IPv6, опционально)
+[slipstream-server IPv4 :53/udp+tcp]     [slipstream-server IPv6 :53/udp+tcp]
+          └───────────────┬───────────────────────┘
+                          ▼
+         [127.0.0.1:10806: Xray VLESS plain] ──► direct / WARP ──► Интернет
 ```
 
 ---
 
 ## Шаг 1. Настройка DNS-записей
 
-У вашего домена (например, `example.com`) создайте две записи у регистратора или в Cloudflare (**проксирование Cloudflare / оранжевое облако должно быть ВЫКЛЮЧЕНО**):
+У вашего домена (например, `example.com`) создайте записи у регистратора или в Cloudflare (**проксирование / оранжевое облако должно быть ВЫКЛЮЧЕНО**):
 
 | Тип | Имя | Значение | TTL |
 | :--- | :--- | :--- | :--- |
-| `A` | `ns1.example.com` | `YOUR_SERVER_IP` | Auto / 300 |
+| `A` | `ns1.example.com` | `YOUR_SERVER_IPV4` | Auto / 300 |
 | `NS` | `t.example.com` | `ns1.example.com` | Auto / 300 |
+| `AAAA` *(рекомендуется для ×2 скорости)* | `ns2.example.com` | `YOUR_SERVER_IPV6` | Auto / 300 |
+| `NS` *(рекомендуется для ×2 скорости)* | `t2.example.com` | `ns2.example.com` | Auto / 300 |
 
-> **Совет по задержке и потерям:** чем ближе сервер авторитативного NS к резолверам (например, в РФ/СНГ для пользователей в РФ или в Европе для европейских), тем меньше потерь и повторных запросов на промежуточных узлах.
-> **Длина домена:** чем короче зона (например, `t.example.com` или `d.ex.io`), тем больше байт полезной нагрузки помещается в один QNAME.
-
-Проверка делегирования с любого компьютера:
+Проверка делегирования:
 ```bash
 dig +short NS t.example.com
-# Должно вернуть: ns1.example.com.
 dig +short A ns1.example.com
-# Должно вернуть: YOUR_SERVER_IP
+dig +short NS t2.example.com
+dig +short AAAA ns2.example.com
 ```
 
 ---
@@ -81,18 +88,15 @@ dig +short A ns1.example.com
 ## Шаг 2. Сборка и запуск серверной части (Linux)
 
 ### Вариант А: Сборка бинарника в Docker (рекомендуется)
-На сервере или локальной Linux-машине (требуется только Docker):
-
 ```bash
 git clone https://github.com/pulaskin/slipstream-turbo.git
 cd slipstream-turbo
 ./deploy/build-server-docker.sh
+# Готовый бинарник: dist/slipstream-server-linux-amd64
 ```
-Готовый бинарник появится в `dist/slipstream-server-linux-amd64`.
 
 ### Вариант Б: Сборка напрямую на сервере (Ubuntu / Debian)
 Требуется Rust `1.88+`, `cmake`, `pkg-config`, `libssl-dev`, `build-essential`:
-
 ```bash
 sudo apt update && sudo apt install -y cmake pkg-config libssl-dev git build-essential
 cargo build --release -p slipstream-server
@@ -100,9 +104,9 @@ sudo mkdir -p /opt/dnstunnel
 sudo cp target/release/slipstream-server /opt/dnstunnel/slipstream-server
 ```
 
-### Генерация ключей и настройка ОС
+### Генерация ключей, фаервол и запуск systemd
 
-1. Скопируйте бинарник в `/opt/dnstunnel/slipstream-server` и создайте TLS-сертификат для QUIC + `reset.seed`:
+1. Создайте компактный ECDSA P-256 сертификат для QUIC и `reset.seed`:
 ```bash
 sudo mkdir -p /opt/dnstunnel
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
@@ -112,43 +116,54 @@ head -c 32 /dev/urandom > /opt/dnstunnel/reset.seed
 chmod 600 /opt/dnstunnel/slip.key /opt/dnstunnel/reset.seed
 ```
 
-2. Освободите порт `53/udp`, если его занимает `systemd-resolved` (`DNSStubListener=no` в `/etc/systemd/resolved.conf`), и откройте порт в фаерволе:
+2. Освободите порт `53` (если занят `systemd-resolved`, задайте `DNSStubListener=no` в `/etc/systemd/resolved.conf`) и откройте **UDP и TCP порт 53** (TCP/53 обязателен для Big-Batch!):
 ```bash
 sudo ufw allow 53/udp
+sudo ufw allow 53/tcp
 ```
 
-3. Примените сетевой тюнинг (`sysctl`) и `NOTRACK` (обязательно для высоких QPS, чтобы не переполнялась таблица `nf_conntrack`):
+3. Примените `sysctl`, `NOTRACK` (IPv4 + IPv6) и запустите сервисы:
 ```bash
 sudo cp deploy/99-dnstunnel.conf /etc/sysctl.d/99-dnstunnel.conf
 sudo sysctl --system
 
 sudo cp deploy/slipstream-server.service /etc/systemd/system/slipstream-server.service
-# Отредактируйте --domain t.example.com на ваш домен!
+# Замените t.example.com на ваш домен:
 sudo nano /etc/systemd/system/slipstream-server.service
 
 sudo mkdir -p /etc/systemd/system/slipstream-server.service.d
 sudo cp deploy/notrack.conf /etc/systemd/system/slipstream-server.service.d/notrack.conf
 
+# Опционально (рекомендуется): второй IPv6 Multi-NS инстанс для удвоения скорости
+sudo cp deploy/slipstream-server-ipv6.service /etc/systemd/system/slipstream-server-ipv6.service
+# Замените YOUR_SERVER_IPV6 и t2.example.com:
+sudo nano /etc/systemd/system/slipstream-server-ipv6.service
+
 sudo systemctl daemon-reload
 sudo systemctl enable --now slipstream-server
-sudo systemctl status slipstream-server
+# Если настроили IPv6 Multi-NS:
+sudo systemctl enable --now slipstream-server-ipv6
 ```
 
 ### Настройка прокси за сервером (`127.0.0.1:10806`)
-`slipstream-server` пробрасывает TCP-соединения на `--target-address 127.0.0.1:10806`. Туда можно поставить `Xray` (VLESS без шифрования на localhost, так как туннель уже защищён TLS 1.3 внутри QUIC) или любой SOCKS5-сервер.
-
-Пример конфига `Xray` лежит в [`deploy/xray-config.example.json`](deploy/xray-config.example.json):
-- `noKernelTun: true` и `keepAlive: 25` — обязательно, если за сервером используется WireGuard/WARP (kernel TUN конфликтует с некоторыми сырыми IP-соединениями).
-- `sniffing.routeOnly: true` — чтобы домены не перезаписывали IP назначения при маршрутизации.
-- Инвертированная маршрутизация: локальный трафик `direct`, `udp:443` (QUIC поверх туннеля) в `block`, остальной зарубежный трафик в `warp` или внешний VLESS.
+Пример конфига `Xray` (VLESS без шифрования на localhost + маршрутизация заблокированного трафика через WARP) лежит в [`deploy/xray-config.example.json`](deploy/xray-config.example.json). Подробности выбора параметров — в [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 
 ---
 
-## Шаг 3. Сборка и запуск клиентской части
+## Шаг 3. Сборка и встраивание клиентской части
 
-### Вариант 1: CLI-клиент (`slipstream-client`) для Linux / macOS
-Собирает стандартный локальный TCP-прокси (слушает, например, `127.0.0.1:7000` и пробрасывает трафик к `target-address` на сервере через DNS):
+### Вариант 1: C-FFI библиотека с 6-IP DoT/DoH/TCP агрегаторами (`crates/vitrum-slipstream`, рекомендуется)
+Оптимальна для встраивания в iOS, macOS, Android и десктопные VPN-приложения:
+```bash
+cargo build --release -p vitrum-slipstream
+```
+Заголовочный файл и modulemap:
+- [`crates/vitrum-slipstream/include/vitrum_slipstream.h`](crates/vitrum-slipstream/include/vitrum_slipstream.h)
+- [`crates/vitrum-slipstream/include/module.modulemap`](crates/vitrum-slipstream/include/module.modulemap)
 
+Подробная инструкция по интеграции (JSON-конфиг, `roundRobin` балансировка портов в Xray, параметры `hev-socks5-tunnel`, iOS 50 МБ Jetsam) — в **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**.
+
+### Вариант 2: CLI-клиент (`slipstream-client`) для Linux / macOS / Windows
 ```bash
 cargo build --release -p slipstream-client
 ./target/release/slipstream-client \
@@ -157,47 +172,23 @@ cargo build --release -p slipstream-client
   --tcp-listen-port 7000 \
   --congestion-control dcubic
 ```
-> Поверх `127.0.0.1:7000` подключается ваш клиент Xray / sing-box / v2ray с сервером `127.0.0.1:7000` (VLESS plain с тем же UUID, что на сервере).
-
-### Вариант 2: C-FFI библиотека с DoT/DoH агрегаторами (`crates/vitrum-slipstream`)
-Именно этот модуль даёт максимальную скорость на мобильных сетях с лимитами QPS, объединяя:
-- автотест системного DNS (`Turbo` при быстром резолвере),
-- **6-IP пулы Яндекс DoT (`:853`) + DoH (`:443`)** с фоновым `Pre-Warm`,
-- автоматическое включение **`COBS-255`** и **`Batch-3850`**.
-
-Сборка статической библиотеки на macOS/iOS:
-```bash
-cargo build --release -p vitrum-slipstream
-# Заголовочный файл и modulemap лежат в:
-# crates/vitrum-slipstream/include/vitrum_slipstream.h
-# crates/vitrum-slipstream/include/module.modulemap
-```
-Конфигурация передаётся в `vitrum_slipstream_start(json_config)` — см. формат JSON в [`crates/vitrum-slipstream/include/vitrum_slipstream.h`](crates/vitrum-slipstream/include/vitrum_slipstream.h).
+Поверх `127.0.0.1:7000` подключается ваш клиент Xray / sing-box (VLESS plain, `"security": "none"`).
 
 ---
 
-## Шаг 4. Проверка работы и диагностика
+## Шаг 4. Быстрая проверка и диагностика
 
-1. **Проверка живых проб сервера с любой машины:**
-   - `9probe.<nonce>.t.example.com` (`TXT`) → должен вернуть 900 байт (`SLIPOK9:...`).
+1. **Проверка живых проб сервера:**
+   - `9probe.<nonce>.t.example.com` (`TXT`) → 900 Б (`SLIPOK9:...`).
    - `9r8.<raw_bytes>.<nonce>.t.example.com` (`TXT`) → проверка 8-битной прозрачности (`SLIP8OK:...`).
-   - `9big3850.<nonce>.t.example.com` (`TXT`, `EDNS=4096`) → должен вернуть 3 850 байт (`SLIPBIG:...`).
-
-2. **Логи сервера:**
-   ```bash
-   journalctl -u slipstream-server -f
-   ```
-   Если в логах появляется `flow_blocked=true` — увеличьте приёмные окна QUIC на стороне клиента (`initial_max_data` / `initial_max_stream_data`).
-
-3. **Переполнение `conntrack`:**
-   Убедитесь, что `deploy/notrack.conf` применён:
-   ```bash
-   sudo iptables -t raw -L -n -v | grep 53
-   ```
+   - `9big3850.<nonce>.t.example.com` (`TXT`, `EDNS=4096`) → 3 850 Б (`SLIPBIG:...`).
+   - `9tcp24000.<nonce>.t.example.com` (`TXT`) → `TC=1` по UDP и 24 000 Б по TCP/53 (`SLIPTCP:...`).
+2. **Логи сервера:** `journalctl -u slipstream-server -f`
+3. **Проверка `NOTRACK`:** `sudo iptables -t raw -L -n -v | grep 53` и `sudo ip6tables -t raw -L -n -v | grep 53`
 
 ---
 
 ## Благодарности и лицензия
 
-Основано на [`Mygod/slipstream-rust`](https://github.com/Mygod/slipstream-rust) и [`picoquic`](https://github.com/private-octopus/picoquic). Оригинальная документация сохранена в [`README.upstream.md`](README.upstream.md).
+Основано на [`Mygod/slipstream-rust`](https://github.com/Mygod/slipstream-rust) и [`picoquic`](https://github.com/private-octopus/picoquic). Оригинальная документация сохранена в [`README.upstream.md`](README.upstream.md), изменения в `vendor/picoquic` задокументированы в [`docs/picoquic-changes.md`](docs/picoquic-changes.md).
 Лицензия: [`LICENSE`](LICENSE) (Apache-2.0).

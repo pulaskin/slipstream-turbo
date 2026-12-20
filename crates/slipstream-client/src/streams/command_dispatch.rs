@@ -18,7 +18,7 @@ use slipstream_ffi::picoquic::{
 };
 
 const STREAM_SEND_BACKLOG_LIMIT_BYTES: u64 = 96 * 1024;
-const CNX_SEND_BACKLOG_LIMIT_BYTES: u64 = 256 * 1024;
+const CNX_SEND_BACKLOG_LIMIT_BYTES: u64 = 192 * 1024;
 use slipstream_ffi::{abort_stream_bidi, SLIPSTREAM_INTERNAL_ERROR};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
@@ -63,11 +63,9 @@ pub(crate) fn drain_commands_buffered(
         }
     }
     while let Ok(command) = command_rx.try_recv() {
-        if !unsafe { (*state_ptr).is_ready() } {
-            if matches!(command, Command::NewStream { .. }) {
-                standby_queue.push(command);
-                continue;
-            }
+        if !unsafe { (*state_ptr).is_ready() } && matches!(command, Command::NewStream { .. }) {
+            standby_queue.push(command);
+            continue;
         }
         handle_command(cnx, state_ptr, command);
     }

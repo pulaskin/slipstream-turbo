@@ -2,14 +2,15 @@ use crate::error::ClientError;
 use slipstream_core::net::is_transient_udp_error;
 use slipstream_dns::{
     build_qname, build_qname_base32_batch, build_qname_base64ci, build_qname_base64ci_batch,
-    build_qname_cobs255_labels, encode_query, encode_query_raw, encode_query_with_edns,
-    QueryParams, CLASS_IN, EDNS_UDP_PAYLOAD_LARGE, RR_TXT,
+    build_qname_base64ci_tcp_batch, build_qname_cobs255_labels, build_qname_cobs255_tcp_labels,
+    encode_query, encode_query_raw, encode_query_with_edns, QueryParams, CLASS_IN,
+    EDNS_UDP_PAYLOAD_LARGE, RR_TXT,
 };
 use slipstream_ffi::picoquic::{
     picoquic_cnx_t, picoquic_current_time, picoquic_prepare_packet_ex, slipstream_clear_poll,
     slipstream_request_poll,
 };
-use slipstream_ffi::{ClientConfig, ResolverMode};
+use slipstream_ffi::ClientConfig;
 use std::collections::HashMap;
 use tokio::net::UdpSocket as TokioUdpSocket;
 
@@ -41,10 +42,15 @@ pub(crate) fn encode_slipstream_query(
     use_cobs255: bool,
     use_base64ci: bool,
     use_batch: bool,
+    use_tcp_batch: bool,
 ) -> Result<Vec<u8>, ClientError> {
     if use_cobs255 && use_batch {
-        let labels = build_qname_cobs255_labels(payload, domain)
-            .map_err(|err| ClientError::new(err.to_string()))?;
+        let labels = if use_tcp_batch {
+            build_qname_cobs255_tcp_labels(payload, domain)
+        } else {
+            build_qname_cobs255_labels(payload, domain)
+        }
+        .map_err(|err| ClientError::new(err.to_string()))?;
         return encode_query_raw(
             dns_id,
             &labels,
@@ -56,7 +62,9 @@ pub(crate) fn encode_slipstream_query(
         )
         .map_err(|err| ClientError::new(err.to_string()));
     }
-    let qname = if use_base64ci && use_batch {
+    let qname = if use_base64ci && use_batch && use_tcp_batch {
+        build_qname_base64ci_tcp_batch(payload, domain)
+    } else if use_base64ci && use_batch {
         build_qname_base64ci_batch(payload, domain)
     } else if use_batch {
         build_qname_base32_batch(payload, domain)
@@ -92,6 +100,7 @@ pub(crate) async fn send_poll_queries(
     use_cobs255: bool,
     use_base64ci: bool,
     use_batch: bool,
+    use_tcp_batch: bool,
     local_addr_storage: &mut slipstream_ffi::SockaddrStorage,
     dns_id: &mut u16,
     resolver: &mut ResolverState,
@@ -156,6 +165,7 @@ pub(crate) async fn send_poll_queries(
             use_cobs255,
             use_base64ci,
             use_batch,
+            use_tcp_batch,
         )?;
 
         let dest = sockaddr_storage_to_socket_addr(&addr_to)?;
@@ -168,7 +178,7 @@ pub(crate) async fn send_poll_queries(
             }
             return Err(ClientError::new(err.to_string()));
         }
-        if resolver.mode == ResolverMode::Authoritative {
+        if dest == resolver.addr {
             resolver.inflight_poll_ids.insert(poll_id, current_time);
         }
     }

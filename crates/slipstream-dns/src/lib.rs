@@ -14,7 +14,8 @@ pub use base64ci::{
 };
 pub use cobs255::{
     decode as cobs255_decode, encode as cobs255_encode, Cobs255Error, BASE32_BATCH_PREFIX,
-    BASE64_CI_BATCH_PREFIX, COBS255_BATCH_PREFIX,
+    BASE64_CI_BATCH_PREFIX, BASE64_CI_TCP_BATCH_PREFIX, COBS255_BATCH_PREFIX,
+    COBS255_TCP_BATCH_PREFIX,
 };
 pub use codec::{
     decode_query, decode_query_with_domains, decode_response, encode_query, encode_query_raw,
@@ -48,6 +49,10 @@ pub fn build_qname_base64ci(payload: &[u8], domain: &str) -> Result<String, DnsE
 
 pub fn build_qname_base64ci_batch(payload: &[u8], domain: &str) -> Result<String, DnsError> {
     build_qname_base64ci_with_prefix(payload, domain, BASE64_CI_BATCH_PREFIX)
+}
+
+pub fn build_qname_base64ci_tcp_batch(payload: &[u8], domain: &str) -> Result<String, DnsError> {
+    build_qname_base64ci_with_prefix(payload, domain, BASE64_CI_TCP_BATCH_PREFIX)
 }
 
 fn build_qname_base64ci_with_prefix(
@@ -89,6 +94,21 @@ pub fn build_qname_base32_batch(payload: &[u8], domain: &str) -> Result<String, 
 }
 
 pub fn build_qname_cobs255_labels(payload: &[u8], domain: &str) -> Result<Vec<Vec<u8>>, DnsError> {
+    build_qname_cobs255_labels_with_prefix(payload, domain, COBS255_BATCH_PREFIX)
+}
+
+pub fn build_qname_cobs255_tcp_labels(
+    payload: &[u8],
+    domain: &str,
+) -> Result<Vec<Vec<u8>>, DnsError> {
+    build_qname_cobs255_labels_with_prefix(payload, domain, COBS255_TCP_BATCH_PREFIX)
+}
+
+fn build_qname_cobs255_labels_with_prefix(
+    payload: &[u8],
+    domain: &str,
+    prefix: u8,
+) -> Result<Vec<Vec<u8>>, DnsError> {
     let domain = domain.trim_end_matches('.');
     if domain.is_empty() {
         return Err(DnsError::new("domain must not be empty"));
@@ -99,7 +119,7 @@ pub fn build_qname_cobs255_labels(payload: &[u8], domain: &str) -> Result<Vec<Ve
     }
     let encoded = cobs255_encode(payload);
     let mut full = Vec::with_capacity(1 + encoded.len());
-    full.push(COBS255_BATCH_PREFIX);
+    full.push(prefix);
     full.extend_from_slice(&encoded);
     let mut labels: Vec<Vec<u8>> = full.chunks(MAX_LABEL_LEN).map(|c| c.to_vec()).collect();
     for part in domain.split('.').filter(|s| !s.is_empty()) {
@@ -135,9 +155,7 @@ pub fn build_probe64_qname(domain: &str, nonce: &str) -> Result<String, DnsError
 
     let mut unsplit = String::with_capacity(max_chars);
     unsplit.push_str("9c64");
-    unsplit.push_str(
-        std::str::from_utf8(BASE64_CI_ALPHABET).expect("BASE64_CI_ALPHABET is ASCII"),
-    );
+    unsplit.push_str(std::str::from_utf8(BASE64_CI_ALPHABET).expect("BASE64_CI_ALPHABET is ASCII"));
     for i in 0..pad_len {
         unsplit.push(BASE64_CI_ALPHABET[i % BASE64_CI_ALPHABET.len()] as char);
     }
@@ -304,8 +322,8 @@ mod tests {
     }
 
     #[test]
-    fn base64ci_and_base32_round_trip_on_10char_domain() {
-        let domain = "t.test.org";
+    fn base64ci_and_base32_round_trip_on_ten_char_domain() {
+        let domain = "t.exmpl.io";
         assert_eq!(max_payload_len_for_domain(domain).unwrap(), 149);
         assert_eq!(max_payload_len_base64ci(domain).unwrap(), 178);
         assert_eq!(super::max_payload_len_cobs255(domain).unwrap(), 237);
@@ -340,6 +358,7 @@ mod tests {
             payload: Some(&batch),
             rcode: None,
             edns_udp_size: 4096,
+            tc: false,
         })
         .expect("encode 3509B batch resp");
         assert!(resp.len() < 3920);
@@ -357,14 +376,18 @@ mod tests {
             probe_bytes.clone(),
             b"abcd".to_vec(),
             b"t".to_vec(),
-            b"test".to_vec(),
-            b"org".to_vec(),
+            b"exmpl".to_vec(),
+            b"io".to_vec(),
         ];
         let r8_pkt =
             super::encode_query_raw(0x1111, &r8_labels, RR_TXT, CLASS_IN, true, false, 4096)
                 .unwrap();
         match decode_query(&r8_pkt, domain) {
-            Err(DecodeQueryError::ProbeReply { payload, edns_udp_size, .. }) => {
+            Err(DecodeQueryError::ProbeReply {
+                payload,
+                edns_udp_size,
+                ..
+            }) => {
                 assert_eq!(edns_udp_size, 4096);
                 assert_eq!(&payload[..8], b"SLIP8OK:");
                 assert_eq!(&payload[8..], &probe_bytes[..]);
@@ -376,14 +399,18 @@ mod tests {
             b"9big3850".to_vec(),
             b"abcd".to_vec(),
             b"t".to_vec(),
-            b"test".to_vec(),
-            b"org".to_vec(),
+            b"exmpl".to_vec(),
+            b"io".to_vec(),
         ];
         let big_pkt =
             super::encode_query_raw(0x2222, &big_labels, RR_TXT, CLASS_IN, true, false, 4096)
                 .unwrap();
         match decode_query(&big_pkt, domain) {
-            Err(DecodeQueryError::ProbeReply { payload, edns_udp_size, .. }) => {
+            Err(DecodeQueryError::ProbeReply {
+                payload,
+                edns_udp_size,
+                ..
+            }) => {
                 assert_eq!(edns_udp_size, 4096);
                 assert_eq!(payload.len(), 3850);
                 assert_eq!(&payload[..8], b"SLIPBIG:");
@@ -391,7 +418,9 @@ mod tests {
             other => panic!("expected 9big ProbeReply, got {:?}", other),
         }
 
-        let payload178: Vec<u8> = (0..178u8).map(|i| i.wrapping_mul(37).wrapping_add(5)).collect();
+        let payload178: Vec<u8> = (0..178u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(5))
+            .collect();
         let qname = build_qname_base64ci(&payload178, domain).unwrap();
         assert!(qname.trim_end_matches('.').len() <= 253);
         let pkt = encode_query(&QueryParams {
@@ -426,10 +455,10 @@ mod tests {
 
     #[test]
     fn probes_return_expected_payloads() {
-        let domain = "t.test.org";
+        let domain = "t.exmpl.io";
         let pkt9 = encode_query(&QueryParams {
             id: 1,
-            qname: "9probe.abc123.t.test.org.",
+            qname: "9probe.abc123.t.exmpl.io.",
             qtype: RR_TXT,
             qclass: CLASS_IN,
             rd: true,

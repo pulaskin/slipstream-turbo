@@ -561,28 +561,66 @@ static int picoquic_is_packet_probably_lost(picoquic_cnx_t* cnx,
         delta_seq = pkt_ctx->highest_acknowledged - old_p->sequence_number;
 
         if (delta_seq > 0) {
-            /* Set a timer relative to that last packet */
-            int64_t rack_delay = (old_p->send_path->smoothed_rtt >> 2);
-            int is_pooled_tls = (cnx->quic != NULL && cnx->quic->slipstream_gentle_cc >= 2);
-            delta_sent = pkt_ctx->latest_time_acknowledged - old_p->send_time;
-            if (is_pooled_tls) {
-                /* Multi-IP DoT/DoH aggregation introduces 15-80ms inter-IP jitter and 3-12 pkt reordering;
-                 * widen RACK reordering window so normal cross-IP reordering never causes false CWND cuts. */
-                rack_delay = (old_p->send_path->smoothed_rtt >> 1);
-                if (rack_delay < 100000) {
-                    rack_delay = 100000;
-                } else if (rack_delay > 250000) {
-                    rack_delay = 250000;
-                }
-            } else if (rack_delay > PICOQUIC_RACK_DELAY / 2) {
-                rack_delay = PICOQUIC_RACK_DELAY / 2;
+            uint64_t remote_max_ack_delay = cnx->remote_parameters.max_ack_delay;
+            if (remote_max_ack_delay > 25000) {
+                remote_max_ack_delay = 25000;
             }
+            delta_sent = pkt_ctx->latest_time_acknowledged - old_p->send_time;
             retransmit_time = old_p->send_time + old_p->send_path->retransmit_timer;
-            rack_timer_min = pkt_ctx->highest_acknowledged_time + rack_delay
-                - delta_sent + cnx->remote_parameters.max_ack_delay;
-            if (!is_pooled_tls || delta_seq >= 8) {
-                if (retransmit_time > rack_timer_min) {
-                    retransmit_time = rack_timer_min;
+            if (cnx->slipstream_tcp_batch_mode) {
+                /* Slipstream TCP/53 Big-Batch mode (DoT/DoH/TCP over 6-IP x 2-slot pools with
+                 * up to 22 Big-Batches / ~418 QUIC pkts in flight): on higher-RTT mobile LTE
+                 * (240-360ms), cross-IP jitter and TLS rotation easily reach 250-550ms
+                 * and 100-150 pkts of reordering. Require delta_seq >= 160 (~8.5 Big-Batches),
+                 * keep rack_delay in [350ms, 900ms] with at most rack_delay/4 subtracted, and
+                 * floor base retransmit_time at 750ms so live batches never trigger retransmit
+                 * storms while real drops still recover within ~0.8s. */
+                uint64_t base_retx = old_p->send_path->retransmit_timer;
+                if (base_retx < 750000) {
+                    base_retx = 750000;
+                }
+                retransmit_time = old_p->send_time + base_retx;
+                int64_t rack_delay = (int64_t)old_p->send_path->smoothed_rtt;
+                if (rack_delay < 350000) {
+                    rack_delay = 350000;
+                } else if (rack_delay > 900000) {
+                    rack_delay = 900000;
+                }
+                if (delta_seq >= 160) {
+                    int64_t eff_delta_sent = delta_sent;
+                    if (eff_delta_sent < 0) {
+                        eff_delta_sent = 0;
+                    } else if (eff_delta_sent > (rack_delay >> 2)) {
+                        eff_delta_sent = (rack_delay >> 2);
+                    }
+                    rack_timer_min = pkt_ctx->highest_acknowledged_time + rack_delay
+                        - eff_delta_sent + remote_max_ack_delay;
+                    if (retransmit_time > rack_timer_min) {
+                        retransmit_time = rack_timer_min;
+                    }
+                }
+            } else {
+                /* Set a timer relative to that last packet */
+                int64_t rack_delay = (old_p->send_path->smoothed_rtt >> 2);
+                int is_pooled_tls = (cnx->quic != NULL && cnx->quic->slipstream_gentle_cc >= 2);
+                if (is_pooled_tls) {
+                    /* Multi-IP DoT/DoH aggregation introduces 15-80ms inter-IP jitter and 3-12 pkt reordering;
+                     * widen RACK reordering window so normal cross-IP reordering never causes false CWND cuts. */
+                    rack_delay = (old_p->send_path->smoothed_rtt >> 1);
+                    if (rack_delay < 100000) {
+                        rack_delay = 100000;
+                    } else if (rack_delay > 250000) {
+                        rack_delay = 250000;
+                    }
+                } else if (rack_delay > PICOQUIC_RACK_DELAY / 2) {
+                    rack_delay = PICOQUIC_RACK_DELAY / 2;
+                }
+                rack_timer_min = pkt_ctx->highest_acknowledged_time + rack_delay
+                    - delta_sent + remote_max_ack_delay;
+                if (!is_pooled_tls || delta_seq >= 12) {
+                    if (retransmit_time > rack_timer_min) {
+                        retransmit_time = rack_timer_min;
+                    }
                 }
             }
             if (retransmit_time <= current_time || old_p->is_ack_trap) {

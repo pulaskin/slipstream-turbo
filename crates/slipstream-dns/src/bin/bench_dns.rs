@@ -67,6 +67,7 @@ fn main() {
 
     let question = Question {
         name: qname.clone(),
+        raw_labels: Vec::new(),
         qtype: RR_TXT,
         qclass: CLASS_IN,
     };
@@ -77,6 +78,8 @@ fn main() {
         question: &question,
         payload: Some(&payload),
         rcode: None,
+        edns_udp_size: 0,
+        tc: false,
     };
     let response = encode_response(&response_params).expect("encode response");
 

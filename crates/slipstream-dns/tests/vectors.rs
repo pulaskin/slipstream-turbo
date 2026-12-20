@@ -106,10 +106,14 @@ fn vectors_match_codec() {
             Err(DecodeQueryError::Drop) => {
                 panic!("{}: unexpected drop", vector.name);
             }
+            Err(DecodeQueryError::ProbeReply { .. } | DecodeQueryError::TcpProbe { .. }) => {
+                panic!("{}: unexpected probe reply", vector.name);
+            }
         }
 
         let question = Question {
             name: vector.qname.clone(),
+            raw_labels: Vec::new(),
             qtype,
             qclass: CLASS_IN,
         };
@@ -123,6 +127,8 @@ fn vectors_match_codec() {
                 question: &question,
                 payload: Some(&payload),
                 rcode: None,
+                edns_udp_size: 0,
+                tc: false,
             })
             .expect("encode response_ok");
             let expected = decode_hex(&resp.packet_hex);
@@ -140,18 +146,33 @@ fn vectors_match_codec() {
                 question: &question,
                 payload: None,
                 rcode: None,
+                edns_udp_size: 0,
+                tc: false,
             })
             .expect("encode response_no_data");
             let expected = decode_hex(&resp.packet_hex);
-            assert_eq!(encoded.len(), resp.packet_len, "{}", vector.name);
+            // Slipstream Turbo appends an RFC 2308 SOA (TTL=0) authority record on empty
+            // NameError/Ok responses so recursive resolvers never negative-cache poll replies.
             assert_eq!(
-                encoded, expected,
-                "{}: response_no_data mismatch",
+                &encoded[..4],
+                &expected[..4],
+                "{}: response_no_data header",
+                vector.name
+            );
+            assert_eq!(
+                u16::from_be_bytes([encoded[8], encoded[9]]),
+                1,
+                "{}: expected SOA NSCOUNT=1",
+                vector.name
+            );
+            assert!(
+                decode_response(&encoded).is_none(),
+                "{}: response_no_data should be ignored",
                 vector.name
             );
             assert!(
                 decode_response(&expected).is_none(),
-                "{}: response_no_data should be ignored",
+                "{}: fixture response_no_data should be ignored",
                 vector.name
             );
         }
@@ -165,18 +186,40 @@ fn vectors_match_codec() {
                 question: &question,
                 payload: None,
                 rcode: Some(rcode),
+                edns_udp_size: 0,
+                tc: false,
             })
             .expect("encode response_error");
             let expected = decode_hex(&resp.packet_hex);
-            assert_eq!(encoded.len(), resp.packet_len, "{}", vector.name);
-            assert_eq!(
-                encoded, expected,
-                "{}: response_error mismatch",
+            if matches!(rcode, Rcode::Ok | Rcode::NameError) {
+                assert_eq!(
+                    &encoded[..4],
+                    &expected[..4],
+                    "{}: response_error header",
+                    vector.name
+                );
+                assert_eq!(
+                    u16::from_be_bytes([encoded[8], encoded[9]]),
+                    1,
+                    "{}: expected SOA NSCOUNT=1",
+                    vector.name
+                );
+            } else {
+                assert_eq!(encoded.len(), resp.packet_len, "{}", vector.name);
+                assert_eq!(
+                    encoded, expected,
+                    "{}: response_error mismatch",
+                    vector.name
+                );
+            }
+            assert!(
+                decode_response(&encoded).is_none(),
+                "{}: response_error should be ignored",
                 vector.name
             );
             assert!(
                 decode_response(&expected).is_none(),
-                "{}: response_error should be ignored",
+                "{}: fixture response_error should be ignored",
                 vector.name
             );
         }

@@ -29,9 +29,10 @@ use slipstream_ffi::{
         picoquic_create_client_cnx, picoquic_current_time, picoquic_disable_keep_alive,
         picoquic_enable_keep_alive, picoquic_enable_path_callbacks,
         picoquic_enable_path_callbacks_default, picoquic_get_next_wake_delay,
-        picoquic_prepare_next_packet_ex, picoquic_set_callback, slipstream_clear_poll,
-        slipstream_cnx_send_backlog, slipstream_has_ready_stream, slipstream_is_flow_blocked,
-        slipstream_set_gentle_cc, PICOQUIC_CONNECTION_ID_MAX_SIZE, PICOQUIC_MAX_PACKET_SIZE, PICOQUIC_PACKET_LOOP_RECV_MAX,
+        picoquic_prepare_next_packet_ex, picoquic_set_callback, picoquic_set_max_data_control,
+        picoquic_set_preemptive_repeat_policy, slipstream_clear_poll, slipstream_cnx_send_backlog,
+        slipstream_has_ready_stream, slipstream_is_flow_blocked, slipstream_set_gentle_cc,
+        PICOQUIC_CONNECTION_ID_MAX_SIZE, PICOQUIC_MAX_PACKET_SIZE, PICOQUIC_PACKET_LOOP_RECV_MAX,
         PICOQUIC_PACKET_LOOP_SEND_MAX,
     },
     socket_addr_to_storage, take_crypto_errors, ClientConfig, QuicGuard, ResolverMode,
@@ -66,7 +67,7 @@ const SAVER_STANDBY_IDLE_SECS: u64 = 30;
 const RECONNECT_SLEEP_MIN_MS: u64 = 250;
 const RECONNECT_SLEEP_MAX_MS: u64 = 5_000;
 const FLOW_BLOCKED_LOG_INTERVAL_US: u64 = 1_000_000;
-const HANDSHAKE_WATCHDOG_US: u64 = 5_000_000;
+const HANDSHAKE_WATCHDOG_US: u64 = 8_000_000;
 const GROUP_HEALTH_MIN_ELAPSED_SECS: u64 = 12;
 
 #[derive(Clone, Debug)]
@@ -99,6 +100,7 @@ pub struct PoolHealth {
 }
 
 impl PoolHealth {
+    #[allow(dead_code)]
     pub fn new(total_sessions: usize, priority_meta: Vec<PriorityResolverMeta>) -> Self {
         let mut resolvers = HashMap::with_capacity(priority_meta.len());
         for meta in &priority_meta {
@@ -128,10 +130,7 @@ impl PoolHealth {
 
     pub fn record_base64ci_failure(&self, resolver_key: &str) -> bool {
         if let Ok(mut inner) = self.inner.lock() {
-            let entry = inner
-                .resolvers
-                .entry(resolver_key.to_string())
-                .or_default();
+            let entry = inner.resolvers.entry(resolver_key.to_string()).or_default();
             entry.b64_fail_count += 1;
             if entry.b64_fail_count >= 2 && !entry.base64ci_broken {
                 entry.base64ci_broken = true;
@@ -369,15 +368,19 @@ fn compute_active_mtu(
             .map_err(|err| ClientError::new(err.to_string()))?
             .min(235);
         if m == 0 {
-            return Err(ClientError::new("MTU computed to zero; check domain length"));
+            return Err(ClientError::new(
+                "MTU computed to zero; check domain length",
+            ));
         }
         return Ok(m as u32);
     }
     if use_base64ci {
-        let m = max_payload_len_base64ci(domain)
-            .map_err(|err| ClientError::new(err.to_string()))?;
+        let m =
+            max_payload_len_base64ci(domain).map_err(|err| ClientError::new(err.to_string()))?;
         if m == 0 {
-            return Err(ClientError::new("MTU computed to zero; check domain length"));
+            return Err(ClientError::new(
+                "MTU computed to zero; check domain length",
+            ));
         }
         return Ok(m as u32);
     }
@@ -385,7 +388,9 @@ fn compute_active_mtu(
         let m = max_payload_len_base32_batch(domain)
             .map_err(|err| ClientError::new(err.to_string()))?;
         if m == 0 {
-            return Err(ClientError::new("MTU computed to zero; check domain length"));
+            return Err(ClientError::new(
+                "MTU computed to zero; check domain length",
+            ));
         }
         return Ok(m as u32);
     }
@@ -451,6 +456,7 @@ async fn run_client_inner(
     let mut active_use_cobs255 = config.use_cobs255;
     let mut active_use_base64ci = config.use_base64ci;
     let mut active_use_batch = config.use_batch;
+    let mut active_use_tcp_batch = config.use_tcp_batch;
     let mut active_cc_profile = config.cc_profile;
     let mut active_resolvers_spec: Vec<ResolverSpec> = config.resolvers.to_vec();
     let mut current_resolver_key = active_resolvers_spec
@@ -534,17 +540,17 @@ async fn run_client_inner(
             )));
         }
         let _quic_guard = QuicGuard::new(quic);
-        let effective_cc = match cc_override.as_ref() {
-            Some(cstr) => cstr.as_ptr(),
-            None => {
-                if active_cc_profile >= 2 {
-                    c"dcubic".as_ptr()
-                } else {
-                    match resolvers[0].mode {
-                        ResolverMode::Authoritative => c"bbr".as_ptr(),
-                        ResolverMode::Recursive => c"dcubic".as_ptr(),
-                    }
-                }
+        let effective_cc = if active_cc_profile >= 2 {
+            // DoH (2), DoT (3), and TCP:1253/53 (4) rely on slipstream_gentle_cc CWND tuning
+            // inside dcubic; ignore any user `cc=bbr` override which drops CWND to 940 B on DNS MTU.
+            c"dcubic".as_ptr()
+        } else {
+            match cc_override.as_ref() {
+                Some(cstr) => cstr.as_ptr(),
+                None => match resolvers[0].mode {
+                    ResolverMode::Authoritative => c"bbr".as_ptr(),
+                    ResolverMode::Recursive => c"dcubic".as_ptr(),
+                },
             }
         };
         unsafe {
@@ -552,6 +558,10 @@ async fn run_client_inner(
             // so concurrent Slipstream instances (e.g. mixed BBR/DCUBIC pings) never corrupt each other.
             configure_quic(quic, effective_cc, mtu);
             slipstream_set_gentle_cc(quic, active_cc_profile as libc::c_int);
+            if active_cc_profile >= 2 {
+                picoquic_set_preemptive_repeat_policy(quic, 0);
+                picoquic_set_max_data_control(quic, 4096 * 1024);
+            }
             picoquic_enable_path_callbacks_default(quic, 1);
         }
         if let Some(cert) = config.cert {
@@ -623,8 +633,9 @@ async fn run_client_inner(
         }
 
         let mut dns_id = 1u16;
-        let mut recv_buf = vec![0u8; 8192];
+        let mut recv_buf = vec![0u8; 9216];
         let mut send_buf = vec![0u8; PICOQUIC_MAX_PACKET_SIZE];
+        let send_cap = (mtu as usize).min(send_buf.len());
         let packet_loop_send_max =
             loop_send_burst_total(&resolvers, PICOQUIC_PACKET_LOOP_SEND_MAX, active_cc_profile);
         let packet_loop_recv_max =
@@ -681,9 +692,7 @@ async fn run_client_inner(
             drain_path_events(cnx, &mut resolvers, state_ptr, peer_addr_mode);
 
             for resolver in resolvers.iter_mut() {
-                if resolver.mode == ResolverMode::Authoritative {
-                    expire_inflight_polls(&mut resolver.inflight_poll_ids, current_time);
-                }
+                expire_inflight_polls(&mut resolver.inflight_poll_ids, current_time);
             }
 
             let streams_len_for_sleep = unsafe { (*state_ptr).streams_len() };
@@ -722,14 +731,13 @@ async fn run_client_inner(
             }
 
             if !ever_ready
-                && (pool_health.is_some() || !config.fallback_resolvers.is_empty())
                 && current_time.saturating_sub(handshake_started_us) >= HANDSHAKE_WATCHDOG_US
             {
                 handshake_timed_out = true;
                 break;
             }
 
-            if streams_len_for_sleep == 0 && send_backlog == 0 {
+            if ready && streams_len_for_sleep == 0 && send_backlog == 0 {
                 unsafe {
                     slipstream_clear_poll(cnx);
                 }
@@ -740,9 +748,8 @@ async fn run_client_inner(
             let delay_us = if delay_us < 0 { 0 } else { delay_us as u64 };
             // Only spin at DNS_POLL_SLICE_US when there is real traffic/backlog/polls,
             // never merely because a quiet background TCP socket (APNs/Telegram) is open.
-            let mut has_work = send_backlog > 0
-                || idle_us < ACTIVE_WORK_WINDOW_US
-                || !standby_commands.is_empty();
+            let mut has_work =
+                send_backlog > 0 || idle_us < ACTIVE_WORK_WINDOW_US || !standby_commands.is_empty();
             for resolver in resolvers.iter_mut() {
                 if !refresh_resolver_path(cnx, resolver) {
                     continue;
@@ -769,10 +776,28 @@ async fn run_client_inner(
                             let mut target = snapshot
                                 .map(|snapshot| snapshot.target_inflight)
                                 .unwrap_or_else(|| cwnd_target_polls(quality.cwin, mtu));
+                            let rtt_us = quality.rtt.clamp(60_000, 400_000) as usize;
                             if active_cc_profile == 2 {
-                                target = target.clamp(10, 36);
+                                target = if active_use_tcp_batch {
+                                    let bb_cap = (rtt_us * 90 / 1_000_000).clamp(10, 20);
+                                    target.clamp(4, bb_cap)
+                                } else {
+                                    target.clamp(10, 36)
+                                };
                             } else if active_cc_profile == 3 {
-                                target = target.clamp(12, 48);
+                                target = if active_use_tcp_batch {
+                                    let bb_cap = (rtt_us * 95 / 1_000_000).clamp(10, 22);
+                                    target.clamp(4, bb_cap)
+                                } else {
+                                    target.clamp(12, 48)
+                                };
+                            } else if active_cc_profile == 4 {
+                                target = if active_use_tcp_batch {
+                                    let bb_cap = (rtt_us * 150 / 1_000_000).clamp(18, 36);
+                                    target.clamp(6, bb_cap)
+                                } else {
+                                    target.clamp(16, 96)
+                                };
                             }
                             let inflight_packets =
                                 inflight_packet_estimate(quality.bytes_in_transit, mtu);
@@ -788,7 +813,9 @@ async fn run_client_inner(
                 if resolver.mode == ResolverMode::Authoritative
                     && streams_len_for_sleep > 0
                     && !resolver.inflight_poll_ids.is_empty()
-                    && !(active_cc_profile >= 2 && idle_us >= ACTIVE_KA_WINDOW_US && send_backlog == 0)
+                    && !(active_cc_profile >= 2
+                        && idle_us >= ACTIVE_KA_WINDOW_US
+                        && send_backlog == 0)
                 {
                     has_work = true;
                 }
@@ -799,6 +826,20 @@ async fn run_client_inner(
             } else {
                 delay_us.max(1)
             };
+            if ready
+                && active_cc_profile == 0
+                && streams_len_for_sleep > 0
+                && idle_us < 1_000_000
+                && resolvers.iter().any(|r| {
+                    r.mode == ResolverMode::Recursive
+                        && r.added
+                        && r.pending_polls == 0
+                        && r.inflight_poll_ids.is_empty()
+                })
+            {
+                let since_tx = current_time.saturating_sub(last_tx_us);
+                timeout_us = timeout_us.min(5_000u64.saturating_sub(since_tx).max(1));
+            }
             if ready && config.allow_standby && streams_len_for_sleep == 0 && !has_work {
                 let until_standby = standby_idle_us.saturating_sub(idle_us).max(1);
                 timeout_us = timeout_us.min(until_standby);
@@ -836,6 +877,7 @@ async fn run_client_inner(
                                 local_addr_storage: &local_addr_storage,
                                 peer_addr_mode,
                                 resolvers: &mut resolvers,
+                                cc_profile: active_cc_profile,
                             };
                             handle_dns_response(&recv_buf[..size], peer, &mut response_ctx)?;
                             for _ in 1..packet_loop_recv_max {
@@ -885,7 +927,7 @@ async fn run_client_inner(
                         quic,
                         current_time,
                         send_buf.as_mut_ptr(),
-                        send_buf.len(),
+                        send_cap,
                         &mut send_length,
                         &mut addr_to,
                         &mut addr_from,
@@ -939,6 +981,7 @@ async fn run_client_inner(
                     active_use_cobs255,
                     active_use_base64ci,
                     active_use_batch,
+                    active_use_tcp_batch,
                 )?;
 
                 let dest = sockaddr_storage_to_socket_addr(&addr_to)?;
@@ -953,7 +996,8 @@ async fn run_client_inner(
                     if matches!(current_ka_tier, KeepAliveTier::Quiet | KeepAliveTier::Empty)
                         && current_ka_period_us > 0
                     {
-                        let aligned = coalesced_ka_us(current_time, last_tx_us, current_ka_period_us);
+                        let aligned =
+                            coalesced_ka_us(current_time, last_tx_us, current_ka_period_us);
                         unsafe {
                             picoquic_enable_keep_alive(cnx, aligned);
                         }
@@ -1014,15 +1058,31 @@ async fn run_client_inner(
                         let quiet_tls_stream = active_cc_profile >= 2
                             && poll_idle_us >= ACTIVE_KA_WINDOW_US
                             && poll_backlog == 0;
+                        let rtt_us = quality.rtt.clamp(60_000, 400_000) as usize;
                         if active_cc_profile == 2 {
                             pacing_target = if quiet_tls_stream {
                                 1
+                            } else if active_use_tcp_batch {
+                                let bb_cap = (rtt_us * 90 / 1_000_000).clamp(10, 20);
+                                pacing_target.clamp(4, bb_cap)
                             } else {
                                 pacing_target.clamp(10, 36)
                             };
                         } else if active_cc_profile == 3 {
                             pacing_target = if quiet_tls_stream {
                                 1
+                            } else if active_use_tcp_batch {
+                                let bb_cap = (rtt_us * 95 / 1_000_000).clamp(10, 22);
+                                pacing_target.clamp(4, bb_cap)
+                            } else {
+                                pacing_target.clamp(12, 40)
+                            };
+                        } else if active_cc_profile == 4 {
+                            pacing_target = if quiet_tls_stream {
+                                1
+                            } else if active_use_tcp_batch {
+                                let bb_cap = (rtt_us * 150 / 1_000_000).clamp(18, 36);
+                                pacing_target.clamp(6, bb_cap)
                             } else {
                                 pacing_target.clamp(12, 48)
                             };
@@ -1030,13 +1090,12 @@ async fn run_client_inner(
                         let inflight_packets =
                             inflight_packet_estimate(quality.bytes_in_transit, mtu);
                         let inflight = inflight_packets.max(resolver.inflight_poll_ids.len());
-                        let poll_deficit = if streams_len == 0
-                            || (has_ready_stream && !flow_blocked)
-                        {
-                            0
-                        } else {
-                            pacing_target.saturating_sub(inflight)
-                        };
+                        let poll_deficit =
+                            if streams_len == 0 || (has_ready_stream && !flow_blocked) {
+                                0
+                            } else {
+                                pacing_target.saturating_sub(inflight)
+                            };
                         if poll_deficit > 0 && resolver.debug.enabled {
                             debug!(
                                 "cc_state: {} cwnd={} in_transit={} inflight_polls={} rtt_us={} flow_blocked={} deficit={}",
@@ -1059,18 +1118,34 @@ async fn run_client_inner(
                                 active_use_cobs255,
                                 active_use_base64ci,
                                 active_use_batch,
+                                active_use_tcp_batch,
                                 &mut local_addr_storage,
                                 &mut dns_id,
                                 resolver,
                                 peer_addr_mode,
                                 &mut to_send,
-                                &mut send_buf,
+                                &mut send_buf[..send_cap],
                             )
                             .await?;
                         }
                     }
                     ResolverMode::Recursive => {
                         resolver.last_pacing_snapshot = None;
+                        if active_cc_profile == 0
+                            && resolver.pending_polls == 0
+                            && resolver.inflight_poll_ids.is_empty()
+                            && streams_len > 0
+                            && !has_ready_stream
+                        {
+                            let now_rec = unsafe { picoquic_current_time() };
+                            let rec_idle_us =
+                                now_rec.saturating_sub(unsafe { (*state_ptr).last_activity_us() });
+                            if rec_idle_us < 1_000_000
+                                && now_rec.saturating_sub(last_tx_us) >= 5_000
+                            {
+                                resolver.pending_polls = 1;
+                            }
+                        }
                         if resolver.pending_polls > 0 {
                             let burst_max = path_poll_burst_max(resolver, active_cc_profile);
                             if resolver.pending_polls > burst_max {
@@ -1082,20 +1157,25 @@ async fn run_client_inner(
                                     active_use_cobs255,
                                     active_use_base64ci,
                                     active_use_batch,
+                                    active_use_tcp_batch,
                                     &mut local_addr_storage,
                                     &mut dns_id,
                                     resolver,
                                     peer_addr_mode,
                                     &mut to_send,
-                                    &mut send_buf,
+                                    &mut send_buf[..send_cap],
                                 )
                                 .await?;
+                                if to_send < burst_max {
+                                    last_tx_us = unsafe { picoquic_current_time() };
+                                }
                                 resolver.pending_polls = resolver
                                     .pending_polls
                                     .saturating_sub(burst_max)
                                     .saturating_add(to_send);
                             } else {
-                                let mut pending = resolver.pending_polls;
+                                let before = resolver.pending_polls;
+                                let mut pending = before;
                                 send_poll_queries(
                                     cnx,
                                     &udp,
@@ -1103,14 +1183,18 @@ async fn run_client_inner(
                                     active_use_cobs255,
                                     active_use_base64ci,
                                     active_use_batch,
+                                    active_use_tcp_batch,
                                     &mut local_addr_storage,
                                     &mut dns_id,
                                     resolver,
                                     peer_addr_mode,
                                     &mut pending,
-                                    &mut send_buf,
+                                    &mut send_buf[..send_cap],
                                 )
                                 .await?;
+                                if pending < before {
+                                    last_tx_us = unsafe { picoquic_current_time() };
+                                }
                                 resolver.pending_polls = pending;
                             }
                         }
@@ -1172,6 +1256,16 @@ async fn run_client_inner(
         }
 
         if entered_standby {
+            #[cfg(target_vendor = "apple")]
+            unsafe {
+                extern "C" {
+                    fn malloc_zone_pressure_relief(
+                        zone: *mut std::ffi::c_void,
+                        goal: usize,
+                    ) -> usize;
+                }
+                malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+            }
             unsafe {
                 (*state_ptr).reset_for_reconnect();
                 (*state_ptr).set_standby_acceptor_limit(64);
@@ -1214,8 +1308,28 @@ async fn run_client_inner(
         if dropped > 0 {
             warn!("Dropped {} queued commands while reconnecting", dropped);
         }
+        let already_proven = recorded_ready_key.as_deref() == Some(current_resolver_key.as_str());
         if ever_ready {
             consecutive_unready_failures = 0;
+        } else if (already_proven || active_use_tcp_batch) && consecutive_unready_failures == 0 {
+            consecutive_unready_failures += 1;
+            warn!(
+                "Transient handshake timeout on proven resolver (port={}, resolver={}); retrying without downgrade",
+                bound_port, current_resolver_key
+            );
+        } else if active_use_tcp_batch {
+            active_use_tcp_batch = false;
+            warn!(
+                "Falling back from TCP Big-Batch to UDP Batch-3850 after {} (port={}, resolver={})",
+                if handshake_timed_out {
+                    "5s handshake timeout"
+                } else {
+                    "failed handshake"
+                },
+                bound_port,
+                current_resolver_key
+            );
+            reconnect_delay = Duration::from_millis(RECONNECT_SLEEP_MIN_MS);
         } else if active_use_cobs255 {
             active_use_cobs255 = false;
             warn!(
@@ -1264,9 +1378,11 @@ async fn run_client_inner(
                     reported_base32_failure = true;
 
                     // Step A: Prefer a healthy sibling priority resolver (ready_count > 0) before Yandex!
-                    if let Some((good, good_b64)) =
-                        health.pick_healthy_priority_sibling(&current_resolver_key, sibling_cursor, 1)
-                    {
+                    if let Some((good, good_b64)) = health.pick_healthy_priority_sibling(
+                        &current_resolver_key,
+                        sibling_cursor,
+                        1,
+                    ) {
                         sibling_cursor = sibling_cursor.wrapping_add(1);
                         warn!(
                             "Switching session (port={}) from unhealthy priority {} to healthy sibling priority {} (cc_profile={}, base64ci={})",

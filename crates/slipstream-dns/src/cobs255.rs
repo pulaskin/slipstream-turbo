@@ -7,6 +7,10 @@ pub const COBS255_BATCH_PREFIX: u8 = b'_';
 pub const BASE64_CI_BATCH_PREFIX: u8 = b'1';
 /// Single-byte prefix for Base32 QNAME payloads with batch-capable response.
 pub const BASE32_BATCH_PREFIX: u8 = b'0';
+/// Single-byte prefix for COBS-255 QNAME payloads with Adaptive TC=1 -> TCP/53 Big-Batch (~42KB).
+pub const COBS255_TCP_BATCH_PREFIX: u8 = b'~';
+/// Single-byte prefix for Base64-CI QNAME payloads with Adaptive TC=1 -> TCP/53 Big-Batch (~42KB).
+pub const BASE64_CI_TCP_BATCH_PREFIX: u8 = b'!';
 
 /// Forbidden byte in DNS label serialization when splitting on dots.
 const DELIM: u8 = b'.';
@@ -117,7 +121,9 @@ mod tests {
         assert_eq!(decode(&enc_dots).unwrap(), dots);
 
         // 3. No dots, 236 bytes -> exact +1 byte overhead = 237 bytes
-        let nodots: Vec<u8> = (0..236u8).map(|i| if i == b'.' { b'X' } else { i }).collect();
+        let nodots: Vec<u8> = (0..236u8)
+            .map(|i| if i == b'.' { b'X' } else { i })
+            .collect();
         let enc_no = encode(&nodots);
         assert!(!enc_no.contains(&b'.'));
         assert_eq!(enc_no.len(), 237);

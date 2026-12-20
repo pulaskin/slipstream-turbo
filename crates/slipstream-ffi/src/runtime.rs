@@ -79,7 +79,12 @@ unsafe fn configure_quic_common(quic: *mut picoquic_quic_t, mtu: u32) {
     picoquic_set_preemptive_repeat_policy(quic, 1);
     picoquic_disable_port_blocking(quic, 1);
     picoquic_set_stream_data_consumption_mode(quic, 1);
-    picoquic_set_max_data_control(quic, (stream_write_buffer_bytes() as u64).max(4 * 1024 * 1024));
+    let max_data = if std::env::var_os("SLIPSTREAM_STREAM_WRITE_BUFFER_BYTES").is_some() {
+        stream_write_buffer_bytes() as u64
+    } else {
+        (stream_write_buffer_bytes() as u64).max(2048 * 1024)
+    };
+    picoquic_set_max_data_control(quic, max_data);
     picoquic_set_mtu_max(quic, mtu);
     picoquic_set_initial_send_mtu(quic, mtu, mtu);
     picoquic_set_key_log_file_from_env(quic);

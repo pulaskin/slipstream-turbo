@@ -36,7 +36,7 @@ extern "C" {
 #endif
 
 #ifndef PICOQUIC_MAX_PACKET_SIZE
-#define PICOQUIC_MAX_PACKET_SIZE 2048
+#define PICOQUIC_MAX_PACKET_SIZE 1456
 #endif
 #define PICOQUIC_MIN_SEGMENT_SIZE 32
 #define PICOQUIC_ENFORCED_INITIAL_MTU 129 /* TODO: MTU */
@@ -47,7 +47,7 @@ extern "C" {
 #define PICOQUIC_DEFAULT_0RTT_WINDOW (10*PICOQUIC_ENFORCED_INITIAL_MTU)
 #define PICOQUIC_NB_PATH_TARGET 8
 #define PICOQUIC_NB_PATH_DEFAULT 2
-#define PICOQUIC_MAX_PACKETS_IN_POOL 64
+#define PICOQUIC_MAX_PACKETS_IN_POOL 0
 #define PICOQUIC_STORED_IP_MAX 16
 
 #define PICOQUIC_INITIAL_RTT 250000ull /* 250 ms */
@@ -1130,7 +1130,7 @@ typedef struct st_picoquic_path_t {
     unsigned int rtt_is_initialized : 1; /* RTT was measured at least once. */
     unsigned int slipstream_path_mode : 2; /* 0=unknown, 1=recursive, 2=authoritative */
     unsigned int slipstream_no_ack_delay : 1; /* Disable delayed ACK for this path */
-    unsigned int slipstream_gentle_cc : 2; /* 0 = Turbo, 1 = Gentle */
+    unsigned int slipstream_gentle_cc : 3; /* 0=Turbo, 1=UDP-Gentle, 2=DoH, 3=DoT, 4=TCP-Fast */
     
     /* Management of retransmissions in a path.
      * The "path_packet" variables are used for the RACK algorithm, per path, to avoid
@@ -1330,6 +1330,9 @@ typedef struct st_picoquic_cnx_t {
 
     /* Disable ack delay */
     unsigned int no_ack_delay : 1; /* Whether the ack delay is disabled, no impact on transport parameters */
+
+    /* Slipstream: reliable TCP/53 Big-Batch mode across multi-IP resolvers (wide RACK, no preemptive repeat) */
+    unsigned int slipstream_tcp_batch_mode : 1;
 
     /* PMTUD policy */
     picoquic_pmtud_policy_enum pmtud_policy;
@@ -1997,9 +2000,13 @@ uint8_t* picoquic_format_max_data_frame(picoquic_cnx_t* cnx, uint8_t* bytes, uin
 uint8_t* picoquic_format_max_stream_data_frame(picoquic_cnx_t* cnx, picoquic_stream_head_t* stream, uint8_t* bytes, uint8_t* bytes_max, int* more_data, int* is_pure_ack, uint64_t new_max_data);
 uint64_t picoquic_cc_increased_window(picoquic_cnx_t* cnx, uint64_t previous_window); /* Trigger sending more data if window increases */
 uint8_t* picoquic_format_max_streams_frame_if_needed(picoquic_cnx_t* cnx, uint8_t* bytes, uint8_t* bytes_max, int* more_data, int* is_pure_ack);
+void* picoquic_transient_alloc(size_t size);
+void picoquic_transient_free(void* ptr);
 void picoquic_stream_data_node_recycle(picoquic_stream_data_node_t* stream_data);
 picoquic_stream_data_node_t* picoquic_stream_data_node_alloc(picoquic_quic_t* quic);
+picoquic_stream_data_node_t* picoquic_stream_data_node_alloc_sized(picoquic_quic_t* quic, size_t data_length);
 void picoquic_clear_stream(picoquic_stream_head_t* stream);
+void picoquic_consume_discarded_stream_data(picoquic_cnx_t* cnx, picoquic_stream_head_t* stream);
 void picoquic_delete_stream(picoquic_cnx_t * cnx, picoquic_stream_head_t * stream);
 picoquic_local_cnxid_list_t* picoquic_find_or_create_local_cnxid_list(picoquic_cnx_t* cnx, uint64_t unique_path_id, int do_create);
 picoquic_local_cnxid_t* picoquic_create_local_cnxid(picoquic_cnx_t* cnx,

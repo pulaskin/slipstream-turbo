@@ -8,7 +8,7 @@ pub type SockaddrStorage = libc::sockaddr_storage;
 pub type SockaddrStorage = winapi::shared::ws2def::SOCKADDR_STORAGE;
 
 pub const PICOQUIC_CONNECTION_ID_MAX_SIZE: usize = 20;
-pub const PICOQUIC_MAX_PACKET_SIZE: usize = 2048;
+pub const PICOQUIC_MAX_PACKET_SIZE: usize = 1456;
 pub const PICOQUIC_RESET_SECRET_SIZE: usize = 16;
 pub const PICOQUIC_PACKET_LOOP_RECV_MAX: usize = 10;
 pub const PICOQUIC_PACKET_LOOP_SEND_MAX: usize = 10;
@@ -317,10 +317,14 @@ extern "C" {
     pub fn slipstream_clear_poll(cnx: *mut picoquic_cnx_t);
     pub fn slipstream_is_flow_blocked(cnx: *mut picoquic_cnx_t) -> c_int;
     pub fn slipstream_has_ready_stream(cnx: *mut picoquic_cnx_t) -> c_int;
+    pub fn slipstream_has_bulk_data(cnx: *mut picoquic_cnx_t) -> c_int;
+    pub fn slipstream_mark_ack_needed(cnx: *mut picoquic_cnx_t, current_time: u64);
     pub fn slipstream_stream_send_backlog(cnx: *mut picoquic_cnx_t, stream_id: u64) -> u64;
     pub fn slipstream_cnx_send_backlog(cnx: *mut picoquic_cnx_t) -> u64;
     pub fn slipstream_set_gentle_cc(quic: *mut picoquic_quic_t, gentle: c_int);
     pub fn slipstream_disable_ack_delay(cnx: *mut picoquic_cnx_t);
+    pub fn slipstream_set_tcp_batch_mode(cnx: *mut picoquic_cnx_t, enabled: c_int);
+    pub fn slipstream_cnx_data_received(cnx: *mut picoquic_cnx_t) -> u64;
     pub fn slipstream_find_path_id_by_addr(
         cnx: *mut picoquic_cnx_t,
         addr_peer: *const sockaddr,

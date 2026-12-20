@@ -2,9 +2,19 @@
 use std::os::unix::io::AsRawFd;
 use std::sync::Once;
 
-pub const STREAM_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+#[cfg(target_os = "ios")]
+pub const STREAM_WRITE_BUFFER_BYTES: usize = 96 * 1024;
+#[cfg(target_os = "ios")]
 pub const STREAM_READ_BUFFER_MIN_BYTES: usize = 32 * 1024;
-pub const STREAM_READ_BUFFER_MAX_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "ios")]
+pub const STREAM_READ_BUFFER_MAX_BYTES: usize = 96 * 1024;
+
+#[cfg(not(target_os = "ios"))]
+pub const STREAM_WRITE_BUFFER_BYTES: usize = 1024 * 1024;
+#[cfg(not(target_os = "ios"))]
+pub const STREAM_READ_BUFFER_MIN_BYTES: usize = 256 * 1024;
+#[cfg(not(target_os = "ios"))]
+pub const STREAM_READ_BUFFER_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 static STREAM_WRITE_BUFFER_INIT: Once = Once::new();
 static mut STREAM_WRITE_BUFFER_BYTES_OVERRIDE: usize = STREAM_WRITE_BUFFER_BYTES;

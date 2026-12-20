@@ -118,3 +118,26 @@ The following use `picoquic_internal.h` and therefore depend on picoquic interna
 - Internal usage means the submodule version is coupled to slipstream. Any picoquic update
   should re-validate these fields and wrappers.
 - Public APIs added above are called from Rust via `crates/slipstream-ffi/src/picoquic.rs`.
+
+## Slipstream Turbo additions (Server v8.3 + Client v17.4)
+
+- **Upstream double-free fix (`frames.c`, `quicctx.c`):**
+  - Fixed `picoquic_stream_data_callback` double-free when consuming discarded/reset stream data and guarded Apple slab `picoquic_transient_free` with a 1-bit ownership tag.
+- **High-RTT Mobile LTE Big-Batch RACK (`loss_recovery.c`, `picoquic_internal.h`):**
+  - Added `cnx->slipstream_tcp_batch_mode` bitfield (`slipstream_set_tcp_batch_mode` in `slipstream_poll.c`).
+  - When enabled on the server, widens RACK thresholds (`delta_seq >= 160`, `rack_delay` clamped to `[350ms, 900ms]` with at most `rack_delay / 4` subtracted, `base_retx >= 750ms`) and disables preemptive repeat so 6-IP x 2-slot Big-Batch reordering never causes retransmit storms on 240–360ms LTE links.
+  - On the client side (`quic->slipstream_gentle_cc >= 2`), widens RACK for pooled DoH/DoT/TCP bridges (`delta_seq >= 12`, `rack_delay` `[100ms, 250ms]`) and caps `remote_max_ack_delay` at `25ms`.
+- **Per-transport CUBIC profiles & pacing quantum (`cubic.c`, `pacing.c`, `picoquic_internal.h`):**
+  - Added `slipstream_gentle_cc` profiles `0..4` (Turbo UDP, Gentle UDP, DoH-Balanced, DoT-Fast, TCP-Fast) with tailored initial/min/max CWND, effective MTU, and HyStart suppression on reliable TCP-backed transports (`>= 2`).
+  - Raised minimum pacing quantum to `24 KB` for small DNS-tunnel MTUs (`< 600 B`) in `pacing.c` to prevent excessive timer wakeups.
+- **Role-specific transport parameters & proactive `MAX_STREAM_DATA` (`quicctx.c`, `frames.c`):**
+  - `picoquic_init_transport_parameters(tp, client_mode)` sets `1 MB / 2 MB / max_ack_delay=5ms` on clients (keeping iOS RSS bounded) and `2 MB / 8 MB / max_ack_delay=1ms` on servers.
+  - Proactive `MAX_STREAM_DATA` renewal triggers at 1/4 window consumption (`consumed_offset + 3/4 * win > maxdata_local`) to prevent stalls on high-BDP downloads.
+- **Zero-retention Apple memory optimization (`quicctx.c`, `packet.c`, `sender.c`, `picoquic.h`):**
+  - Stack-allocated decrypt scratch (`packet.c`), size-classed `picoquic_stream_data_node_alloc_sized`, `PICOQUIC_MAX_PACKETS_IN_POOL = 0`, `PICOQUIC_MAX_PACKET_SIZE = 1456`, and `#ifdef __APPLE__` 64 KB size-classed `mmap` slab allocator returning empty slabs immediately via `munmap()`.
+- **RTT period update & packet buffer clamp (`timing.c`, `sender.c`):**
+  - Fixed `UINT64_MAX` initial `rtt_packet_previous_period` comparison and timer inequality in `timing.c` so initial handshake RTT spikes do not stay frozen for the lifetime of the connection.
+  - Clamped `packet_max` to `send_buffer_max - *send_length` in `sender.c` (`picoquic_prepare_packet_ex`) to prevent buffer overruns during coalesced server batching.
+- **Additional server/client FFI helpers (`crates/slipstream-ffi/cc/slipstream_poll.c`):**
+  - Server: `slipstream_has_bulk_data`, `slipstream_mark_ack_needed`, `slipstream_set_tcp_batch_mode`, `slipstream_cnx_data_received`.
+  - Client: `slipstream_clear_poll`, `slipstream_stream_send_backlog`, `slipstream_cnx_send_backlog`, `slipstream_set_gentle_cc`.

@@ -102,7 +102,7 @@ mod tests {
         let mut seen = [false; 256];
         for &b in BASE64_CI_ALPHABET {
             assert_ne!(b, b'.');
-            assert!(b >= 0x21 && b <= 0x7E);
+            assert!((0x21..=0x7E).contains(&b));
             let low = b.to_ascii_lowercase();
             assert!(!seen[low as usize], "duplicate char {}", low as char);
             seen[low as usize] = true;

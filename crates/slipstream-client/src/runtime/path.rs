@@ -22,6 +22,10 @@ const DOT_FAST_LOOP_BURST_NUM: usize = 48;
 const DOT_FAST_LOOP_BURST_DEN: usize = 10;
 const DOT_FAST_DATA_SEND_NUM: usize = 64;
 const DOT_FAST_DATA_SEND_DEN: usize = 10;
+const TCP_FAST_LOOP_BURST_NUM: usize = 80;
+const TCP_FAST_LOOP_BURST_DEN: usize = 10;
+const TCP_FAST_DATA_SEND_NUM: usize = 128;
+const TCP_FAST_DATA_SEND_DEN: usize = 10;
 
 pub(crate) fn apply_path_mode(
     cnx: *mut picoquic_cnx_t,
@@ -104,11 +108,7 @@ fn path_peer_addr(cnx: *mut picoquic_cnx_t, unique_path_id: u64) -> Option<Socke
     sockaddr_storage_to_socket_addr(&storage).ok()
 }
 
-pub(crate) fn loop_burst_total(
-    resolvers: &[ResolverState],
-    base: usize,
-    cc_profile: u8,
-) -> usize {
+pub(crate) fn loop_burst_total(resolvers: &[ResolverState], base: usize, cc_profile: u8) -> usize {
     resolvers.iter().fold(0usize, |acc, resolver| {
         acc.saturating_add(path_burst_for_base(base, resolver.mode, cc_profile))
     })
@@ -134,6 +134,13 @@ pub(crate) fn loop_send_burst_total(
                     .max(1),
             )
         }),
+        4 => resolvers.iter().fold(0usize, |acc, _| {
+            acc.saturating_add(
+                base.saturating_mul(TCP_FAST_DATA_SEND_NUM)
+                    .saturating_div(TCP_FAST_DATA_SEND_DEN)
+                    .max(1),
+            )
+        }),
         _ => loop_burst_total(resolvers, base, cc_profile),
     }
 }
@@ -153,6 +160,10 @@ fn path_burst_for_base(base: usize, mode: ResolverMode, cc_profile: u8) -> usize
                 .saturating_mul(DOT_FAST_LOOP_BURST_NUM)
                 .saturating_div(DOT_FAST_LOOP_BURST_DEN)
                 .max(1),
+            4 => base
+                .saturating_mul(TCP_FAST_LOOP_BURST_NUM)
+                .saturating_div(TCP_FAST_LOOP_BURST_DEN)
+                .max(1),
             _ => base.saturating_mul(AUTHORITATIVE_LOOP_MULTIPLIER),
         },
         ResolverMode::Recursive => match cc_profile {
@@ -164,6 +175,10 @@ fn path_burst_for_base(base: usize, mode: ResolverMode, cc_profile: u8) -> usize
             3 => base
                 .saturating_mul(DOT_FAST_LOOP_BURST_NUM)
                 .saturating_div(DOT_FAST_LOOP_BURST_DEN)
+                .max(1),
+            4 => base
+                .saturating_mul(TCP_FAST_LOOP_BURST_NUM)
+                .saturating_div(TCP_FAST_LOOP_BURST_DEN)
                 .max(1),
             _ => base.saturating_mul(AUTHORITATIVE_LOOP_MULTIPLIER),
         },

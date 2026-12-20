@@ -1,3 +1,6 @@
+use crate::mini_batch::{
+    bind_loopback_udp, send_large_dns_chunks, send_synthetic_servfail, LOCAL_UDP_SAFE_MAX_BYTES,
+};
 use bytes::Bytes;
 use h2::client::SendRequest;
 use http::{Method, Request, StatusCode, Version};
@@ -64,7 +67,7 @@ const MAX_INFLIGHT_STREAMS: usize = 32;
 const AGG_MAX_INFLIGHT_STREAMS: usize = 384;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(2200);
-const MAX_DNS_RESPONSE_BYTES: usize = 4608;
+const MAX_DNS_RESPONSE_BYTES: usize = 65_535;
 
 static SHARED_ROOT_STORE: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
 static SHARED_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
@@ -84,7 +87,7 @@ pub(crate) fn maybe_trim_malloc() {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let prev = LAST_MALLOC_TRIM_MS.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(prev) >= 2000
+        if now_ms.saturating_sub(prev) >= 300
             && LAST_MALLOC_TRIM_MS
                 .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
@@ -152,11 +155,12 @@ impl DohBridgeHandle {
             let rx = self.metrics.rx_udp.load(Ordering::Relaxed);
             if rx > 0 {
                 tracing::info!(
-                    "DoH bridge {}: rx={} ok_data={} ok_small={} prewarm={} http_err={} transport_err={} timeout={} drop_sem={}",
+                    "DoH bridge {}: rx={} ok_data={} ok_small={} big_batch={} prewarm={} http_err={} transport_err={} timeout={} drop_sem={}",
                     self.endpoint.ip,
                     rx,
                     self.metrics.ok_data.load(Ordering::Relaxed),
                     self.metrics.ok_small.load(Ordering::Relaxed),
+                    self.metrics.big_batch_rx.load(Ordering::Relaxed),
                     self.metrics.prewarm_hits.load(Ordering::Relaxed),
                     self.metrics.http_err.load(Ordering::Relaxed),
                     self.metrics.transport_err.load(Ordering::Relaxed),
@@ -194,11 +198,12 @@ impl DohAggregatorHandle {
             let rx = self.metrics.rx_udp.load(Ordering::Relaxed);
             if rx > 0 {
                 tracing::info!(
-                    "DoH aggregator ({} IPs): rx={} ok_data={} ok_small={} prewarm={} http_err={} transport_err={} timeout={} drop_sem={}",
+                    "DoH aggregator ({} IPs): rx={} ok_data={} ok_small={} big_batch={} prewarm={} http_err={} transport_err={} timeout={} drop_sem={}",
                     self.endpoint_count,
                     rx,
                     self.metrics.ok_data.load(Ordering::Relaxed),
                     self.metrics.ok_small.load(Ordering::Relaxed),
+                    self.metrics.big_batch_rx.load(Ordering::Relaxed),
                     self.metrics.prewarm_hits.load(Ordering::Relaxed),
                     self.metrics.http_err.load(Ordering::Relaxed),
                     self.metrics.transport_err.load(Ordering::Relaxed),
@@ -460,8 +465,8 @@ async fn establish_h2(
         .map_err(|e| format!("tcp connect: {}", e))?;
     let _ = tcp.set_nodelay(true);
 
-    let server_name = ServerName::try_from(endpoint.sni)
-        .map_err(|_| format!("invalid sni {}", endpoint.sni))?;
+    let server_name =
+        ServerName::try_from(endpoint.sni).map_err(|_| format!("invalid sni {}", endpoint.sni))?;
     let connector = TlsConnector::from(shared_tls_config());
     let mut tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
         .await
@@ -471,8 +476,8 @@ async fn establish_h2(
 
     let mut builder = h2::client::Builder::new();
     builder
-        .initial_window_size(16 * 1024)
-        .initial_connection_window_size(32 * 1024)
+        .initial_window_size(64 * 1024)
+        .initial_connection_window_size(128 * 1024)
         .max_send_buffer_size(8 * 1024)
         .max_concurrent_streams(MAX_INFLIGHT_STREAMS as u32);
 
@@ -689,8 +694,7 @@ enum DohSendError {
 }
 
 fn base64url_encode_nopad(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
     let mut i = 0;
     while i + 3 <= input.len() {
@@ -763,6 +767,7 @@ struct BridgeMetrics {
     drop_sem: AtomicU64,
     ok_data: AtomicU64,
     ok_small: AtomicU64,
+    big_batch_rx: AtomicU64,
     prewarm_hits: AtomicU64,
     http_err: AtomicU64,
     transport_err: AtomicU64,
@@ -776,6 +781,7 @@ impl BridgeMetrics {
             drop_sem: AtomicU64::new(0),
             ok_data: AtomicU64::new(0),
             ok_small: AtomicU64::new(0),
+            big_batch_rx: AtomicU64::new(0),
             prewarm_hits: AtomicU64::new(0),
             http_err: AtomicU64::new(0),
             transport_err: AtomicU64::new(0),
@@ -784,12 +790,23 @@ impl BridgeMetrics {
     }
 }
 
-async fn send_udp_maybe_delayed(udp: &UdpSocket, resp: &[u8], src_addr: SocketAddr) {
+async fn send_udp_maybe_delayed(
+    udp: &UdpSocket,
+    resp: &[u8],
+    txid: [u8; 2],
+    src_addr: SocketAddr,
+    metrics: &BridgeMetrics,
+) {
     let delay = test_delay_ms();
     if delay > 0 {
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
-    let _ = udp.send_to(resp, src_addr).await;
+    if resp.len() > LOCAL_UDP_SAFE_MAX_BYTES {
+        metrics.big_batch_rx.fetch_add(1, Ordering::Relaxed);
+        send_large_dns_chunks(udp, resp, txid, src_addr).await;
+    } else {
+        let _ = udp.send_to(resp, src_addr).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -806,6 +823,7 @@ async fn handle_udp_query_pools(
     shutdown_flag: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
 ) {
+    let mut replied = false;
     let work = async {
         let mut last_backend_idx: Option<usize> = None;
         let mut last_slot_idx: Option<usize> = None;
@@ -882,7 +900,8 @@ async fn handle_udp_query_pools(
                         }
                         resp[0] = txid[0];
                         resp[1] = txid[1];
-                        send_udp_maybe_delayed(&udp, &resp, src_addr).await;
+                        send_udp_maybe_delayed(&udp, &resp, txid, src_addr, &metrics).await;
+                        replied = true;
                     }
                     return;
                 }
@@ -909,6 +928,9 @@ async fn handle_udp_query_pools(
     if tokio::time::timeout(REQUEST_TIMEOUT, work).await.is_err() {
         metrics.timeout_err.fetch_add(1, Ordering::Relaxed);
     }
+    if !replied && !stop_flag.load(Ordering::SeqCst) && !shutdown_flag.load(Ordering::SeqCst) {
+        send_synthetic_servfail(&udp, txid, src_addr);
+    }
 }
 
 pub async fn start_yandex_doh_bridges(
@@ -919,7 +941,7 @@ pub async fn start_yandex_doh_bridges(
     let mut handles = Vec::with_capacity(YANDEX_DOH_ENDPOINTS.len());
 
     for endpoint in YANDEX_DOH_ENDPOINTS {
-        let udp = match UdpSocket::bind("127.0.0.1:0").await {
+        let udp = match bind_loopback_udp() {
             Ok(sock) => Rc::new(sock),
             Err(_) => continue,
         };
@@ -1035,7 +1057,7 @@ pub async fn start_yandex_doh_aggregator(
     if endpoints.is_empty() {
         return None;
     }
-    let udp = Rc::new(UdpSocket::bind("127.0.0.1:0").await.ok()?);
+    let udp = Rc::new(bind_loopback_udp().ok()?);
     let local_addr = udp.local_addr().ok()?;
     let endpoint_count = endpoints.len();
 
@@ -1088,6 +1110,7 @@ pub async fn start_yandex_doh_aggregator(
                     metrics.rx_udp.fetch_add(1, Ordering::Relaxed);
                     let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                         metrics.drop_sem.fetch_add(1, Ordering::Relaxed);
+                        send_synthetic_servfail(&udp, [buf[0], buf[1]], src_addr);
                         continue;
                     };
                     let txid = [buf[0], buf[1]];

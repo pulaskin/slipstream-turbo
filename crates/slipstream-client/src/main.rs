@@ -183,6 +183,7 @@ fn main() {
         use_base64ci: false,
         use_cobs255: false,
         use_batch: false,
+        use_tcp_batch: false,
         allow_standby: false,
         battery_saver: false,
         standby_idle_secs: 0,

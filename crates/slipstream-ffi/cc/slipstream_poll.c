@@ -28,11 +28,49 @@ int slipstream_has_ready_stream(picoquic_cnx_t *cnx) {
     return picoquic_find_ready_stream(cnx) != NULL ? 1 : 0;
 }
 
+int slipstream_has_bulk_data(picoquic_cnx_t *cnx) {
+    if (cnx == NULL) {
+        return 0;
+    }
+    if (picoquic_find_ready_stream(cnx) != NULL) {
+        return 1;
+    }
+    if (picoquic_first_data_repeat_packet(cnx) != NULL) {
+        return 1;
+    }
+    return 0;
+}
+
+void slipstream_mark_ack_needed(picoquic_cnx_t *cnx, uint64_t current_time) {
+    if (cnx == NULL || cnx->cnx_state != picoquic_state_ready) {
+        return;
+    }
+    if (cnx->nb_paths <= 0 || cnx->path[0] == NULL) {
+        return;
+    }
+    picoquic_set_ack_needed(cnx, current_time, picoquic_packet_context_application, cnx->path[0], 1);
+}
+
 void slipstream_disable_ack_delay(picoquic_cnx_t *cnx) {
     if (cnx == NULL) {
         return;
     }
     cnx->no_ack_delay = 1;
+}
+
+void slipstream_set_tcp_batch_mode(picoquic_cnx_t *cnx, int enabled) {
+    if (cnx == NULL) {
+        return;
+    }
+    cnx->slipstream_tcp_batch_mode = enabled ? 1 : 0;
+    cnx->is_preemptive_repeat_enabled = enabled ? 0 : 1;
+}
+
+uint64_t slipstream_cnx_data_received(picoquic_cnx_t *cnx) {
+    if (cnx == NULL) {
+        return 0;
+    }
+    return cnx->data_received;
 }
 
 int slipstream_find_path_id_by_addr(picoquic_cnx_t *cnx, const struct sockaddr* addr_peer) {
@@ -119,5 +157,5 @@ void slipstream_set_gentle_cc(picoquic_quic_t *quic, int gentle) {
     if (quic == NULL) {
         return;
     }
-    quic->slipstream_gentle_cc = (uint8_t)((gentle <= 0) ? 0 : (gentle >= 3 ? 3 : gentle));
+    quic->slipstream_gentle_cc = (uint8_t)((gentle <= 0) ? 0 : (gentle >= 4 ? 4 : gentle));
 }

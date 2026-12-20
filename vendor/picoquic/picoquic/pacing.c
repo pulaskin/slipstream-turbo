@@ -219,8 +219,16 @@ void picoquic_update_pacing_window(picoquic_pacing_t * pacing, int slow_start, u
                     }
                 }
             }
-            else if (quantum > 16ull * send_mtu) {
-                quantum = 16ull * send_mtu;
+            else {
+                /* DNS tunnel MTU is ~140-240 B; keep pacing quantum at least 24 KB so high-rate
+                 * uploads coalesce cleanly instead of waking Tokio every 1ms for 3.7 KB bursts. */
+                uint64_t max_quantum = 16ull * send_mtu;
+                if (send_mtu < 600 && max_quantum < 24576ull) {
+                    max_quantum = 24576ull;
+                }
+                if (quantum > max_quantum) {
+                    quantum = max_quantum;
+                }
             }
 
         }

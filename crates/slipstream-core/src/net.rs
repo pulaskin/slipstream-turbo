@@ -151,6 +151,30 @@ pub fn bind_udp_socket_addr(
     dual_stack_label: &str,
 ) -> Result<TokioUdpSocket, Error> {
     let socket = Socket::new(socket_domain(&addr), Type::DGRAM, Some(Protocol::UDP))?;
+    // Ensure generous UDP socket buffers: 4 MB on servers/desktop (with graceful fallback)
+    // and 512/256 KB on iOS where NetworkExtension memory is tightly capped at 50 MB.
+    #[cfg(target_os = "ios")]
+    {
+        if socket.set_recv_buffer_size(512 * 1024).is_err() {
+            let _ = socket.set_recv_buffer_size(256 * 1024);
+        }
+        if socket.set_send_buffer_size(256 * 1024).is_err() {
+            let _ = socket.set_send_buffer_size(128 * 1024);
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        if socket.set_recv_buffer_size(4 * 1024 * 1024).is_err()
+            && socket.set_recv_buffer_size(512 * 1024).is_err()
+        {
+            let _ = socket.set_recv_buffer_size(256 * 1024);
+        }
+        if socket.set_send_buffer_size(4 * 1024 * 1024).is_err()
+            && socket.set_send_buffer_size(256 * 1024).is_err()
+        {
+            let _ = socket.set_send_buffer_size(128 * 1024);
+        }
+    }
     if let SocketAddr::V6(_) = addr {
         if let Err(err) = socket.set_only_v6(false) {
             tracing::warn!(

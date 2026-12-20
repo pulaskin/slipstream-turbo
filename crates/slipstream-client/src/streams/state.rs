@@ -8,8 +8,8 @@ use tokio::net::TcpStream as TokioTcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tracing::{debug, info};
 
-pub(super) const DEFAULT_TCP_RCVBUF_BYTES: usize = 256 * 1024;
-pub(super) const CLIENT_WRITE_COALESCE_DEFAULT_BYTES: usize = 256 * 1024;
+pub(super) const DEFAULT_TCP_RCVBUF_BYTES: usize = 64 * 1024;
+pub(super) const CLIENT_WRITE_COALESCE_DEFAULT_BYTES: usize = 64 * 1024;
 
 pub(crate) struct ClientState {
     pub(super) ready: bool,

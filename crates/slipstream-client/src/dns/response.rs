@@ -2,20 +2,21 @@ use crate::error::ClientError;
 use slipstream_dns::{decode_response, unpack_batch_ranges};
 use slipstream_ffi::picoquic::{
     picoquic_cnx_t, picoquic_current_time, picoquic_incoming_packet_ex, picoquic_quic_t,
-    PICOQUIC_PACKET_LOOP_RECV_MAX,
 };
 use slipstream_ffi::{socket_addr_to_storage, ResolverMode};
 use std::net::SocketAddr;
 
 use super::resolver::{PeerAddrMode, ResolverState};
 
-const MAX_POLL_BURST: usize = PICOQUIC_PACKET_LOOP_RECV_MAX;
+const MAX_POLL_BURST: usize = 64;
+const RECURSIVE_TURBO_INFLIGHT_TARGET: usize = 8;
 
 pub(crate) struct DnsResponseContext<'a> {
     pub(crate) quic: *mut picoquic_quic_t,
     pub(crate) local_addr_storage: &'a slipstream_ffi::SockaddrStorage,
     pub(crate) peer_addr_mode: PeerAddrMode,
     pub(crate) resolvers: &'a mut [ResolverState],
+    pub(crate) cc_profile: u8,
 }
 
 pub(crate) fn handle_dns_response(
@@ -25,6 +26,11 @@ pub(crate) fn handle_dns_response(
 ) -> Result<(), ClientError> {
     let peer = ctx.peer_addr_mode.canonicalize(peer);
     let response_id = dns_response_id(buf);
+    if let Some(response_id) = response_id {
+        for resolver in ctx.resolvers.iter_mut() {
+            resolver.inflight_poll_ids.remove(&response_id);
+        }
+    }
     if let Some(mut payload) = decode_response(buf) {
         let resolver_index = ctx
             .resolvers
@@ -78,22 +84,27 @@ pub(crate) fn handle_dns_response(
                 resolver.added = true;
             }
             resolver.debug.dns_responses = resolver.debug.dns_responses.saturating_add(1);
-            if let Some(response_id) = response_id {
-                if resolver.mode == ResolverMode::Authoritative {
-                    resolver.inflight_poll_ids.remove(&response_id);
-                }
-            }
             if resolver.mode == ResolverMode::Recursive {
-                resolver.pending_polls =
-                    resolver.pending_polls.saturating_add(1).min(MAX_POLL_BURST);
+                let add = if ctx.cc_profile == 0
+                    && resolver
+                        .inflight_poll_ids
+                        .len()
+                        .saturating_add(resolver.pending_polls)
+                        < RECURSIVE_TURBO_INFLIGHT_TARGET
+                {
+                    2
+                } else {
+                    1
+                };
+                resolver.pending_polls = resolver
+                    .pending_polls
+                    .saturating_add(add)
+                    .min(MAX_POLL_BURST);
             }
         }
-    } else if let Some(response_id) = response_id {
+    } else if response_id.is_some() {
         if let Some(resolver) = find_resolver_by_addr(ctx.resolvers, peer) {
             resolver.debug.dns_responses = resolver.debug.dns_responses.saturating_add(1);
-            if resolver.mode == ResolverMode::Authoritative {
-                resolver.inflight_poll_ids.remove(&response_id);
-            }
         }
     }
     Ok(())

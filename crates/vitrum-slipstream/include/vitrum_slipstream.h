@@ -12,14 +12,17 @@ extern "C" {
 /// `config_json` is a UTF-8 JSON object:
 /// {
 ///   "domain": "t.example.com",
-///   "resolvers": [{"address": "10.233.58.133:53", "authoritative": false, "priority": true}, ...],
+///   "secondaryDomain": "t2.example.com",   // optional: IPv6 Multi-NS companion zone for 1.6-2x DL boost
+///   "resolvers": [{"address": "10.0.0.1:53", "authoritative": false, "priority": true}],
 ///   "listenHost": "127.0.0.1",
-///   "listenPort": 0,
-///   "poolSize": 8,
-///   "congestionControl": "bbr",
-///   "certPem": "-----BEGIN CERTIFICATE-----...",
+///   "listenPort": 0,                       // 0 = OS-assigned ephemeral ports
+///   "poolSize": 16,                        // max sessions; auto-capped per transport tier
+///   "congestionControl": "dcubic",         // recommended ("dcubic" enables per-transport profiles 0..4)
+///   "certPem": "-----BEGIN CERTIFICATE-----...", // optional pinned server cert PEM
 ///   "keepAliveMs": 400,
-///   "logPath": "/path/to/tunnel.log"
+///   "batterySaver": false,                 // optional: aggressive standby on mobile
+///   "standbyIdleSecs": 45,                 // optional: pause keepalive polling after N idle seconds
+///   "logPath": "/path/to/tunnel.log"       // optional
 /// }
 /// Returns a heap-allocated UTF-8 JSON string (must be freed via `vitrum_slipstream_free`):
 /// {"ok": true, "handle": 1, "port": 54321, "ports": [54321, 54322, ...]}
@@ -33,7 +36,8 @@ void vitrum_slipstream_stop(uint64_t handle);
 int32_t vitrum_slipstream_is_running(uint64_t handle);
 
 /// Returns a heap-allocated UTF-8 JSON array of current system DNS servers
-/// (e.g. ["10.233.58.133:53"]), via Apple's libresolv. Free with `vitrum_slipstream_free`.
+/// (e.g. ["10.0.0.1:53"]), via libresolv (Apple) or /etc/resolv.conf (Linux).
+/// Free with `vitrum_slipstream_free`.
 char *vitrum_slipstream_system_dns(void);
 
 /// Frees a string returned by `vitrum_slipstream_start` or `vitrum_slipstream_system_dns`.

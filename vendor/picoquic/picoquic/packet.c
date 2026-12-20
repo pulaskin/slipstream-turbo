@@ -2473,12 +2473,11 @@ int picoquic_incoming_segment(
     int is_buffered = 0;
     int path_is_not_allocated = 0;
     uint8_t* bytes = NULL;
-    picoquic_stream_data_node_t* decrypted_data = picoquic_stream_data_node_alloc(quic);
-
-    if (decrypted_data == NULL) {
-        return -1;
-    }
-    /* Parse the header and decrypt the segment */
+    picoquic_stream_data_node_t decrypted_stack;
+    picoquic_stream_data_node_t* decrypted_data = &decrypted_stack;
+    memset(decrypted_data, 0, offsetof(picoquic_stream_data_node_t, data));
+    /* Parse the header and decrypt the segment into stack scratch (0 heap allocs for in-order packets;
+     * out-of-order stream chunks allocate exact size-classed nodes in add_chunk_node). */
     ret = picoquic_parse_header_and_decrypt(quic, raw_bytes, length, packet_length, addr_from,
         current_time, decrypted_data, &ph, &cnx, consumed, &new_context_created);
     bytes = decrypted_data->data;
@@ -2615,7 +2614,7 @@ int picoquic_incoming_segment(
                                  * the first segment in packet */
                                 cnx->initial_data_received += packet_length;
                             }
-                            ret = picoquic_incoming_client_initial(&cnx, bytes, packet_length, decrypted_data,
+                            ret = picoquic_incoming_client_initial(&cnx, bytes, packet_length, NULL,
                                 addr_from, addr_to, if_index_to, &ph, current_time, new_context_created);
                             /* Reset the value of first_cnx, as the context may have been deleted */
                             *first_cnx = cnx;
@@ -2623,7 +2622,7 @@ int picoquic_incoming_segment(
                         else {
                             /* TODO: this really depends on the current receive epoch */
                             ret = picoquic_incoming_server_initial(cnx, bytes, packet_length,
-                                decrypted_data, addr_to, if_index_to, &ph, current_time);
+                                NULL, addr_to, if_index_to, &ph, current_time);
                         }
                     }
                 } else {
@@ -2644,11 +2643,11 @@ int picoquic_incoming_segment(
                 }
                 else if (cnx->client_mode)
                 {
-                    ret = picoquic_incoming_server_handshake(cnx, bytes, decrypted_data, addr_to, if_index_to, &ph, current_time);
+                    ret = picoquic_incoming_server_handshake(cnx, bytes, NULL, addr_to, if_index_to, &ph, current_time);
                 }
                 else
                 {
-                    ret = picoquic_incoming_client_handshake(cnx, bytes, decrypted_data, &ph, current_time);
+                    ret = picoquic_incoming_client_handshake(cnx, bytes, NULL, &ph, current_time);
                 }
                 break;
             case picoquic_packet_0rtt_protected:
@@ -2662,11 +2661,11 @@ int picoquic_incoming_segment(
                          * the first segment in packet */
                         cnx->initial_data_received += packet_length;
                     }
-                    ret = picoquic_incoming_0rtt(cnx, bytes, decrypted_data, &ph, current_time);
+                    ret = picoquic_incoming_0rtt(cnx, bytes, NULL, &ph, current_time);
                 }
                 break;
             case picoquic_packet_1rtt_protected:
-                ret = picoquic_incoming_1rtt(cnx, *path_id, bytes, decrypted_data,
+                ret = picoquic_incoming_1rtt(cnx, *path_id, bytes, NULL,
                     &ph, addr_from, addr_to, if_index_to, received_ecn,
                     path_is_not_allocated, current_time);
                 break;
@@ -2748,10 +2747,6 @@ int picoquic_incoming_segment(
         DBG_PRINTF("Packet (%d) error, t: %d, e: %d, pc: %d, pn: %d, l: %zu, ret : 0x%x\n",
             (cnx == NULL) ? -1 : cnx->client_mode, ph.ptype, ph.epoch, ph.pc, (int)ph.pn, length, ret);
         ret = -1;
-    }
-
-    if (decrypted_data != NULL && decrypted_data->bytes == NULL) {
-        picoquic_stream_data_node_recycle(decrypted_data);
     }
 
     return ret;

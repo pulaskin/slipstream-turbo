@@ -303,6 +303,7 @@ const uint8_t* picoquic_decode_stream_reset_frame(picoquic_cnx_t* cnx, const uin
     } else if (!stream->reset_received) {
         stream->reset_received = 1;
         stream->remote_error  = error_code_64;
+        picoquic_consume_discarded_stream_data(cnx, stream);
 
         picoquic_update_max_stream_ID_local(cnx, stream);
 
@@ -1093,7 +1094,10 @@ void picoquic_stream_data_callback(picoquic_cnx_t* cnx, picoquic_stream_head_t* 
         if (data->length >= start) {
             size_t data_length = data->length - start;
             picoquic_stream_data_chunk_callback(cnx, stream, data->bytes + start, data_length);
-            if (picoquic_find_stream(cnx, stream_id) != stream) {
+            if (picoquic_find_stream(cnx, stream_id) != stream ||
+                stream->stop_sending_requested ||
+                stream->is_discarded ||
+                stream->reset_received) {
                 return;
             }
         }
@@ -1114,7 +1118,7 @@ static int add_chunk_node(picoquic_quic_t * quic, picosplay_tree_t* tree, uint64
     picoquic_stream_data_node_t* node = received_data;
     
     if (received_data == NULL || received_data->bytes != NULL || !is_last_frame) {
-        node = picoquic_stream_data_node_alloc(quic);
+        node = picoquic_stream_data_node_alloc_sized(quic, length);
         if (node == NULL) {
             ret = PICOQUIC_ERROR_MEMORY;
         }
@@ -1246,6 +1250,12 @@ static int picoquic_stream_network_input(picoquic_cnx_t* cnx, uint64_t stream_id
      */
 
     if (ret == 0) {
+        if (stream->stop_sending_requested || stream->is_discarded || stream->reset_received) {
+            picoquic_consume_discarded_stream_data(cnx, stream);
+            if (stream->fin_received && !stream->fin_signalled) {
+                stream->fin_signalled = 1;
+            }
+        } else {
         uint64_t delivered_offset = picoquic_stream_delivered_offset(cnx, stream);
 
         if (stream->direct_receive_fn != NULL) {
@@ -1292,6 +1302,7 @@ static int picoquic_stream_network_input(picoquic_cnx_t* cnx, uint64_t stream_id
                 picoquic_stream_data_callback(cnx, stream);
             }
         }
+        }
     }
 
     /* Either the direct receive or the data queueing can set the "fin_signalled" bit when all data expected
@@ -1306,7 +1317,13 @@ static int picoquic_stream_network_input(picoquic_cnx_t* cnx, uint64_t stream_id
 
         if (!is_deleted) {
             if (!stream->fin_signalled) {
-                if (!stream->fin_received && !stream->reset_received && 2 * stream->consumed_offset > stream->maxdata_local) {
+                uint64_t stream_win = cnx->local_parameters.initial_max_stream_data_bidi_local;
+                if (stream_win == 0) {
+                    stream_win = 0x80000;
+                }
+                if (!stream->fin_received && !stream->reset_received &&
+                    !stream->stop_sending_requested && !stream->is_discarded &&
+                    stream->consumed_offset + ((3 * stream_win) / 4) > stream->maxdata_local) {
                     cnx->max_stream_data_needed = 1;
                 }
             }
@@ -4359,12 +4376,17 @@ uint8_t * picoquic_format_required_max_stream_data_frames(picoquic_cnx_t* cnx,
 
     while (stream != NULL) {
         if (!stream->fin_received) {
-            uint64_t new_window = picoquic_cc_increased_window(cnx, stream->maxdata_local);
-
-            if (!stream->reset_received && 2 * stream->consumed_offset > stream->maxdata_local) {
+            uint64_t stream_win = cnx->local_parameters.initial_max_stream_data_bidi_local;
+            if (stream_win == 0) {
+                stream_win = 0x80000;
+            }
+            if (!stream->reset_received &&
+                !stream->stop_sending_requested && !stream->is_discarded &&
+                stream->consumed_offset + ((3 * stream_win) / 4) > stream->maxdata_local) {
+                uint64_t new_max = stream->consumed_offset + stream_win;
                 bytes0 = bytes;
 
-                if ((bytes = picoquic_format_max_stream_data_frame(cnx, stream, bytes, bytes_max, more_data, is_pure_ack, stream->maxdata_local + new_window)) == bytes0) {
+                if ((bytes = picoquic_format_max_stream_data_frame(cnx, stream, bytes, bytes_max, more_data, is_pure_ack, new_max)) == bytes0) {
                     /* not enough space for this frame. */
                     break;
                 }

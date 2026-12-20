@@ -7,7 +7,7 @@ pub const CLASS_IN: u16 = 1;
 pub const EDNS_UDP_PAYLOAD: u16 = 1232;
 pub const EDNS_UDP_PAYLOAD_LARGE: u16 = 4096;
 /// 2-byte magic prefix for Multi-Packet QUIC Batch TXT responses: b"SB" + count(u8) + [len(u16be) + pkt]*
-pub const BATCH_RESPONSE_MAGIC: [u8; 2] = [b'S', b'B'];
+pub const BATCH_RESPONSE_MAGIC: [u8; 2] = *b"SB";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rcode {
@@ -55,8 +55,10 @@ pub struct DecodedQuery {
     pub cd: bool,
     pub question: Question,
     pub payload: Vec<u8>,
-    /// True when the client requested a batch-capable prefix ('8', '1', '0').
+    /// True when the client requested a batch-capable prefix ('_', '1', '0', '~', '!').
     pub batch_ok: bool,
+    /// True when the client supports Adaptive TC=1 -> TCP/53 Big-Batch ('~', '!').
+    pub tcp_batch_ok: bool,
     /// Client/resolver advertised EDNS UDP payload size (512 if no OPT record).
     pub client_edns_size: u16,
 }
@@ -78,6 +80,14 @@ pub enum DecodeQueryError {
         question: Question,
         payload: Vec<u8>,
         edns_udp_size: u16,
+    },
+    /// Probe `9tcp<size>`: server replies TC=1 on UDP, or `<size>` bytes TXT on TCP/53.
+    TcpProbe {
+        id: u16,
+        rd: bool,
+        cd: bool,
+        question: Question,
+        size: usize,
     },
 }
 
@@ -103,6 +113,8 @@ pub struct ResponseParams<'a> {
     pub rcode: Option<Rcode>,
     /// EDNS UDP payload size to advertise in response OPT record (0 => default 1232).
     pub edns_udp_size: u16,
+    /// When true, sets TC=1 (truncated) with empty Answer/Authority to trigger TCP/53 retry.
+    pub tc: bool,
 }
 
 #[derive(Debug, Clone)]

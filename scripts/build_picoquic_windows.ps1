@@ -271,6 +271,27 @@ function Copy-CMakeLibrary {
     Copy-Item -Force $libPath $StageDir
 }
 
+function Get-CMakeVisualStudioGenerator {
+    $vswhere = Join-Path "${env:ProgramFiles(x86)}" "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $version = (& $vswhere -latest -products * -property installationVersion 2>$null | Select-Object -First 1)
+        if ($version -match '^(\d+)\.') {
+            switch ([int]$Matches[1]) {
+                18 { return "Visual Studio 18 2026" }
+                17 { return "Visual Studio 17 2022" }
+                16 { return "Visual Studio 16 2019" }
+            }
+        }
+    }
+    if (Test-Path "C:\Program Files\Microsoft Visual Studio\18") {
+        return "Visual Studio 18 2026"
+    }
+    if (Test-Path "C:\Program Files\Microsoft Visual Studio\2022") {
+        return "Visual Studio 17 2022"
+    }
+    return ""
+}
+
 function Invoke-CMakePicoquicBuild {
     param(
         [Parameter(Mandatory = $true)]
@@ -292,10 +313,15 @@ function Invoke-CMakePicoquicBuild {
         throw "picotls Windows compatibility CMake overlay not found at $picotlsWindowsCompatOverlay"
     }
     $picotlsWindowsCompatOverlay = $picotlsWindowsCompatOverlay.Replace('\', '/')
+    $cmakeGenerator = Get-CMakeVisualStudioGenerator
     $cmakeArgs = @(
         "-S", $PicoquicDir,
-        "-B", $BuildDir,
-        "-G", "Visual Studio 17 2022",
+        "-B", $BuildDir
+    )
+    if (![string]::IsNullOrWhiteSpace($cmakeGenerator)) {
+        $cmakeArgs += @("-G", $cmakeGenerator)
+    }
+    $cmakeArgs += @(
         "-A", $Platform,
         "-DPICOQUIC_FETCH_PTLS=ON",
         "-DBUILD_DEMO=OFF",

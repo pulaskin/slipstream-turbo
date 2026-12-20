@@ -11,7 +11,5 @@ mod test_hooks;
 mod tests;
 
 pub(crate) use callback::client_callback;
-pub(crate) use command_dispatch::{
-    drain_commands_buffered, drain_stream_data, handle_command,
-};
+pub(crate) use command_dispatch::{drain_commands_buffered, drain_stream_data, handle_command};
 pub(crate) use state::{ClientState, Command, PathEvent};

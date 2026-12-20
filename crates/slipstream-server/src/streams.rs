@@ -100,11 +100,26 @@ fn check_stream_invariants(state: &ServerState, key: StreamKey, context: &str) {
     metrics::check_stream_invariants(state, key, context);
 }
 
+struct SendStash {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl SendStash {
+    fn len(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos >= self.data.len()
+    }
+}
+
 struct ServerStream {
     write_tx: Option<mpsc::UnboundedSender<StreamWrite>>,
     data_rx: Option<mpsc::Receiver<Vec<u8>>>,
     send_pending: Option<Arc<AtomicBool>>,
-    send_stash: Option<Vec<u8>>,
+    send_stash: Option<SendStash>,
     shutdown_tx: watch::Sender<bool>,
     tx_bytes: u64,
     target_fin_pending: bool,
@@ -282,33 +297,41 @@ pub(crate) unsafe extern "C" fn server_callback(
                     return 0;
                 }
 
-                let mut send_data: Option<Vec<u8>> = None;
-                if let Some(mut stash) = stream.send_stash.take() {
-                    if stash.len() > length {
-                        let remainder = stash.split_off(length);
-                        stream.send_stash = Some(remainder);
-                    }
-                    send_data = Some(stash);
-                } else if let Some(rx) = stream.data_rx.as_mut() {
-                    match rx.try_recv() {
-                        Ok(mut data) => {
-                            if data.len() > length {
-                                let remainder = data.split_off(length);
-                                stream.send_stash = Some(remainder);
+                let mut loaded_chunk: Option<Vec<u8>> = None;
+                let has_source = if stream.send_stash.as_ref().is_some_and(|s| !s.is_empty()) {
+                    true
+                } else {
+                    stream.send_stash = None;
+                    if let Some(rx) = stream.data_rx.as_mut() {
+                        match rx.try_recv() {
+                            Ok(data) if !data.is_empty() => {
+                                loaded_chunk = Some(data);
+                                true
                             }
-                            send_data = Some(data);
+                            Ok(_) => false,
+                            Err(mpsc::error::TryRecvError::Empty) => false,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                stream.data_rx = None;
+                                stream.target_fin_pending = true;
+                                stream.close_after_flush = true;
+                                false
+                            }
                         }
-                        Err(mpsc::error::TryRecvError::Empty) => {}
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            stream.data_rx = None;
-                            stream.target_fin_pending = true;
-                            stream.close_after_flush = true;
-                        }
+                    } else {
+                        false
                     }
-                }
+                };
 
-                if let Some(data) = send_data {
-                    let send_len = data.len();
+                if has_source {
+                    let (src_ptr, send_len, from_stash) =
+                        if let Some(stash) = stream.send_stash.as_ref() {
+                            let take = stash.len().min(length);
+                            (unsafe { stash.data.as_ptr().add(stash.pos) }, take, true)
+                        } else {
+                            let data = loaded_chunk.as_ref().expect("loaded_chunk set");
+                            let take = data.len().min(length);
+                            (data.as_ptr(), take, false)
+                        };
                     let buffer =
                         picoquic_provide_stream_data_buffer(bytes as *mut _, send_len, 0, 1);
                     if buffer.is_null() {
@@ -331,9 +354,27 @@ pub(crate) unsafe extern "C" fn server_callback(
                         return 0;
                     }
                     unsafe {
-                        std::ptr::copy_nonoverlapping(data.as_ptr(), buffer, data.len());
+                        std::ptr::copy_nonoverlapping(src_ptr, buffer, send_len);
                     }
-                    stream.tx_bytes = stream.tx_bytes.saturating_add(data.len() as u64);
+                    if from_stash {
+                        let done = if let Some(stash) = stream.send_stash.as_mut() {
+                            stash.pos += send_len;
+                            stash.is_empty()
+                        } else {
+                            false
+                        };
+                        if done {
+                            stream.send_stash = None;
+                        }
+                    } else if let Some(data) = loaded_chunk {
+                        if send_len < data.len() {
+                            stream.send_stash = Some(SendStash {
+                                data,
+                                pos: send_len,
+                            });
+                        }
+                    }
+                    stream.tx_bytes = stream.tx_bytes.saturating_add(send_len as u64);
                 } else if stream.target_fin_pending {
                     stream.target_fin_pending = false;
                     if stream.close_after_flush {

@@ -1,11 +1,10 @@
 use crate::base32;
 use crate::base64ci::{self, BASE64_CI_ALPHABET, BASE64_CI_PREFIX};
 use crate::cobs255::{
-    self, BASE32_BATCH_PREFIX, BASE64_CI_BATCH_PREFIX, COBS255_BATCH_PREFIX,
+    self, BASE32_BATCH_PREFIX, BASE64_CI_BATCH_PREFIX, BASE64_CI_TCP_BATCH_PREFIX,
+    COBS255_BATCH_PREFIX, COBS255_TCP_BATCH_PREFIX,
 };
-use crate::name::{
-    encode_name, encode_raw_labels, extract_subdomain_labels_multi, parse_name_raw,
-};
+use crate::name::{encode_name, encode_raw_labels, extract_subdomain_labels_multi, parse_name_raw};
 use crate::types::{
     DecodeQueryError, DecodedQuery, DnsError, QueryParams, Rcode, ResponseParams,
     BATCH_RESPONSE_MAGIC, EDNS_UDP_PAYLOAD, EDNS_UDP_PAYLOAD_LARGE, RR_OPT, RR_TXT,
@@ -129,6 +128,20 @@ pub fn decode_query_with_domains(
                 edns_udp_size: EDNS_UDP_PAYLOAD_LARGE,
             });
         }
+        if first_lbl.len() >= 5 && first_lbl[..4].eq_ignore_ascii_case(b"9tcp") {
+            let sz = std::str::from_utf8(&first_lbl[4..])
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(32000)
+                .clamp(16, 60000);
+            return Err(DecodeQueryError::TcpProbe {
+                id: header.id,
+                rd,
+                cd,
+                question,
+                size: sz,
+            });
+        }
     }
 
     let total_sub_bytes: usize = sub_labels.iter().map(|l| l.len()).sum();
@@ -180,9 +193,36 @@ pub fn decode_query_with_domains(
         });
     }
 
-    let (payload, batch_ok) = match ub[0] {
+    let (payload, batch_ok, tcp_batch_ok) = match ub[0] {
+        COBS255_TCP_BATCH_PREFIX => match cobs255::decode(&ub[1..]) {
+            Ok(p) => (p, true, true),
+            Err(_) => {
+                return Err(DecodeQueryError::Reply {
+                    id: header.id,
+                    rd,
+                    cd,
+                    question: Some(question),
+                    rcode: Rcode::ServerFailure,
+                })
+            }
+        },
+        BASE64_CI_TCP_BATCH_PREFIX => match std::str::from_utf8(&ub[1..])
+            .ok()
+            .and_then(|s| base64ci::decode(s).ok())
+        {
+            Some(p) => (p, true, true),
+            None => {
+                return Err(DecodeQueryError::Reply {
+                    id: header.id,
+                    rd,
+                    cd,
+                    question: Some(question),
+                    rcode: Rcode::ServerFailure,
+                })
+            }
+        },
         COBS255_BATCH_PREFIX => match cobs255::decode(&ub[1..]) {
-            Ok(p) => (p, true),
+            Ok(p) => (p, true, false),
             Err(_) => {
                 return Err(DecodeQueryError::Reply {
                     id: header.id,
@@ -197,7 +237,7 @@ pub fn decode_query_with_domains(
             .ok()
             .and_then(|s| base64ci::decode(s).ok())
         {
-            Some(p) => (p, true),
+            Some(p) => (p, true, false),
             None => {
                 return Err(DecodeQueryError::Reply {
                     id: header.id,
@@ -212,7 +252,7 @@ pub fn decode_query_with_domains(
             .ok()
             .and_then(|s| base32::decode(s).ok())
         {
-            Some(p) => (p, true),
+            Some(p) => (p, true, false),
             None => {
                 return Err(DecodeQueryError::Reply {
                     id: header.id,
@@ -227,7 +267,7 @@ pub fn decode_query_with_domains(
             .ok()
             .and_then(|s| base64ci::decode(s).ok())
         {
-            Some(p) => (p, false),
+            Some(p) => (p, false, false),
             None => {
                 return Err(DecodeQueryError::Reply {
                     id: header.id,
@@ -242,7 +282,7 @@ pub fn decode_query_with_domains(
             .ok()
             .and_then(|s| base32::decode(s).ok())
         {
-            Some(p) => (p, false),
+            Some(p) => (p, false, false),
             None => {
                 return Err(DecodeQueryError::Reply {
                     id: header.id,
@@ -262,6 +302,7 @@ pub fn decode_query_with_domains(
         question,
         payload,
         batch_ok,
+        tcp_batch_ok,
         client_edns_size,
     })
 }
@@ -349,25 +390,37 @@ pub fn encode_query_raw(
 }
 
 pub fn encode_response(params: &ResponseParams<'_>) -> Result<Vec<u8>, DnsError> {
-    let payload_len = params.payload.map(|payload| payload.len()).unwrap_or(0);
+    let payload_len = if params.tc {
+        0
+    } else {
+        params.payload.map(|payload| payload.len()).unwrap_or(0)
+    };
 
-    let mut rcode = params.rcode.unwrap_or(if payload_len > 0 {
+    let mut rcode = if params.tc {
         Rcode::Ok
     } else {
-        Rcode::NameError
-    });
+        params.rcode.unwrap_or(if payload_len > 0 {
+            Rcode::Ok
+        } else {
+            Rcode::NameError
+        })
+    };
 
     let mut ancount = 0u16;
-    if payload_len > 0 && rcode == Rcode::Ok {
+    if !params.tc && payload_len > 0 && rcode == Rcode::Ok {
         ancount = 1;
-    } else if params.rcode.is_some() {
+    } else if !params.tc && params.rcode.is_some() {
         rcode = params.rcode.unwrap_or(Rcode::Ok);
     }
-    let include_soa = ancount == 0 && (rcode == Rcode::Ok || rcode == Rcode::NameError);
+    let include_soa =
+        !params.tc && ancount == 0 && (rcode == Rcode::Ok || rcode == Rcode::NameError);
     let nscount: u16 = if include_soa { 1 } else { 0 };
 
-    let mut out = Vec::with_capacity(256);
+    let mut out = Vec::with_capacity(payload_len + 256);
     let mut flags = 0x8000 | 0x0400;
+    if params.tc {
+        flags |= 0x0200;
+    }
     if params.rd {
         flags |= 0x0100;
     }
@@ -450,16 +503,16 @@ fn encode_soa_authority(qname: &str, out: &mut Vec<u8>) -> Result<(), DnsError> 
     let mut rdata = Vec::with_capacity(64);
     encode_name(&mname, &mut rdata)?;
     encode_name(&rname, &mut rdata)?;
-    write_u32(&mut rdata, 1);     // serial
-    write_u32(&mut rdata, 3600);  // refresh
-    write_u32(&mut rdata, 600);   // retry
+    write_u32(&mut rdata, 1); // serial
+    write_u32(&mut rdata, 3600); // refresh
+    write_u32(&mut rdata, 600); // retry
     write_u32(&mut rdata, 86400); // expire
-    write_u32(&mut rdata, 0);     // minimum = 0 (do not negative-cache)
+    write_u32(&mut rdata, 0); // minimum = 0 (do not negative-cache)
 
     encode_name(&zone, out)?;
-    write_u16(out, 6);            // RR_SOA
-    write_u16(out, 1);            // CLASS_IN
-    write_u32(out, 0);            // TTL = 0 (do not negative-cache)
+    write_u16(out, 6); // RR_SOA
+    write_u16(out, 1); // CLASS_IN
+    write_u32(out, 0); // TTL = 0 (do not negative-cache)
     write_u16(out, rdata.len() as u16);
     out.extend_from_slice(&rdata);
     Ok(())
@@ -539,7 +592,7 @@ pub fn is_response(packet: &[u8]) -> bool {
 pub fn unpack_batch_ranges(raw: &[u8]) -> Vec<(usize, usize)> {
     if raw.len() >= 5 && raw[0] == BATCH_RESPONSE_MAGIC[0] && raw[1] == BATCH_RESPONSE_MAGIC[1] {
         let count = raw[2] as usize;
-        if (1..=32).contains(&count) {
+        if (1..=64).contains(&count) {
             let mut cursor = 3usize;
             let mut ranges = Vec::with_capacity(count);
             let mut valid = true;
@@ -605,6 +658,7 @@ mod tests {
             payload: Some(&payload),
             rcode: None,
             edns_udp_size: EDNS_UDP_PAYLOAD,
+            tc: false,
         };
         assert!(encode_response(&params).is_err());
     }
